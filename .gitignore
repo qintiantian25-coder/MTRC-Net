@@ -1,0 +1,62 @@
+.idea/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+CLAUDE.md
+
+# 数据
+data/
+data_hardcase/
+data2/
+data3/
+data4/
+ceshi/
+real_image/
+yuan/
+real_image_test/
+LWIR_test
+
+# 结果
+results/
+# results 的临时副本目录（含 train/val 日志，2026-09 曾被误提交，勿再入库）
+result1/
+
+# 训练产物
+*.pth
+*.ckpt
+*.pt
+
+# 图片（生成的 PNG / SVG 图不上传）
+*.png
+*.svg
+
+# 待删除暂存区（Claude 不直接删项目内容，一律先移到这里由用户处理）
+_trash/
+
+# 辅助工具与临时文件
+.agents/
+.claude/
+skills-lock.json
+ceshi_full.png
+ceshi_sliding.m
+draw_fgafnet.py
+draw_network.py
+draw_pub_quality.py
+real_image.zip
+tools/
+*.zip
+*.docx
+
+# 手工备份文件（.bak / .bak_日期 / .bak-日期 等一律不入库）
+*.bak*
+
+
+# Block-only dry-run 产物（2026-10-07 批准；未批准生成正式 data_block_v1/）
+data_block_v1_dryrun/
+data_block_v1/
+
+# Mixed-v2 典型混合盲元测试集（2026-10-08 生成；测试数据与产物一律不入库）
+data_mixed_v2/
+# Generalized Mixed-v2 路线的 train/val（2026-10-09 生成；该路线已 ABORTED，数据留作历史）
+data_mixed_v2_trainval/
