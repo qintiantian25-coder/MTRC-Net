@@ -128,79 +128,62 @@ results/stage3_train/model_stage2/
 
 ## 4. Testing and Evaluation
 
-Run the Stage-3 test split:
+Generate the Stage-3 outputs and compute the metrics in one command:
+
+```shell
+python main.py --evaluate --config_path ./stage3.cfg
+```
+
+All paths are configured in `[evaluation]` in `stage3.cfg`:
+
+| Key | Meaning |
+|---|---|
+| `checkpoint` | Checkpoint used for inference |
+| `data_root` | Dataset root, default `./data_block_v1` |
+| `output_dir` | Restored images |
+| `gt_dir` | Ground-truth sharp images |
+| `input_dir` | Input blurred images |
+| `mask_dir` | Blind-pixel masks |
+| `save_dir` | CSV metrics |
+| `threshold` | Full-image operable-pixel threshold |
+| `blind_thresholds` | Blind operable-pixel thresholds |
+
+If the restored images already exist in `output_dir`, inference is skipped and
+only the metrics are computed. To force regeneration, remove `output_dir`
+first.
+
+The training-side test loop is also available:
 
 ```shell
 python main.py --test --config_path ./stage3.cfg
 ```
 
-Evaluate saved outputs with ground truth and masks:
-
-```shell
-python evaluation/evaluate.py \
-  --output ./results/stage3_results/data_block_v1/test \
-  --gt ./data_block_v1/test_sharp \
-  --input ./data_block_v1/test_blur \
-  --mask ./data_block_v1/test_mask \
-  --save ./results/eval_q30
-```
-
-Generate the 461 test outputs first if needed:
-
-```shell
-python evaluation/infer_blockv1_test_images.py \
-  --config_path ./stage3.cfg \
-  --checkpoint ./results/stage3_model.pt \
-  --data_root ./data_block_v1 \
-  --out ./results/stage3_results/data_block_v1/test \
-  --require_paper --what Y_Block
-```
-
-For a checkpoint trained by yourself, pass its SHA256 through `--expect_sha`.
-
-### Q30 severity evaluation
-
-`eval_severity.py` expects a roots directory with one subdirectory per severity
-and `val_blur` / `val_sharp` / `val_mask` inside each:
-
-```text
-severity_roots/
-├── Q06/{val_blur,val_sharp,val_mask}
-├── Q12/{val_blur,val_sharp,val_mask}
-├── Q18/{val_blur,val_sharp,val_mask}
-└── Q30/{val_blur,val_sharp,val_mask}
-```
-
-```shell
-python evaluation/eval_severity.py \
-  --config_path ./stage3.cfg \
-  --checkpoint ./results/stage3_model.pt \
-  --roots ./path/to/severity_roots \
-  --severities Q06 Q12 Q18 Q30 \
-  --skip-validate --require_paper \
-  --out ./results/eval_severity
-```
-
 ## 5. Inference
 
-Single image:
+Run inference with one command:
 
 ```shell
-python inference/infer_single.py image.png ./stage3.cfg ./results/stage3_model.pt \
-  --model mtrc --tile 512 --overlap 64
+python main.py --infer --config_path ./stage3.cfg
 ```
 
-Image sequence:
+All inference settings are configured in `[inference]` in `stage3.cfg`:
 
-```shell
-python inference/infer_ceshi.py ./stage3.cfg ./results/stage3_model.pt \
-  --model mtrc --adjacent --input-dir ./path/to/sequence \
-  --output-dir ./results/sequence_restored
-```
+| Key | Meaning |
+|---|---|
+| `checkpoint` | Checkpoint used for inference |
+| `input_image` | Single image path; leave empty for a sequence |
+| `input_dir` | Sequence root, one subdirectory per sequence |
+| `output_dir` | Output root |
+| `model` | `mtrc` |
+| `mode` | `adjacent` or `repeat` |
+| `tile` | Tile size |
+| `overlap` | Tile overlap |
+| `full_frame` | `True` to disable tiling |
 
-`infer_single.py` writes the restored image and a `_detect.png` mask.
-`infer_ceshi.py` writes restored frames, detection maps, and side-by-side
-comparisons. Use `--full-frame` to disable tiling.
+Set `input_image` for a single image, or leave it empty and set `input_dir` for
+a sequence. Single-image inference writes the restored image and a
+`_restored_detect.png` mask; sequence inference writes restored frames,
+detection maps, and side-by-side comparisons.
 
 ## 6. Experimental Results
 
