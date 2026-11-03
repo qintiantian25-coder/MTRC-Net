@@ -26,14 +26,15 @@ pip install -r requirements.txt
 
 ### Download
 
-Datasets and pretrained checkpoints are distributed through GitHub Releases:
+Datasets and pretrained checkpoints will be made available through GitHub
+Releases:
 
 ```text
 https://github.com/qintiantian25-coder/MTRC-Net/releases
 ```
 
-The repository does not track the datasets or `.pt` checkpoints. Place them as
-described below.
+Until they are uploaded, place local files as described below. The repository
+does not track the datasets or `.pt` checkpoints.
 
 ## 2. Data Preparation
 
@@ -89,12 +90,24 @@ results/
 └── stage3_model.pt
 ```
 
-| Checkpoint | Description |
-|---|---|
-| `stage1_model.pt` | Stage-1 IMAN |
-| `stage2_model.pt` | Stage-2 Spatial Res |
-| `stage3_init.pt` | Stage-3 initialization |
-| `stage3_model.pt` | Final MTRC-Net |
+| Checkpoint | Role | Used by |
+|---|---|---|
+| `stage1_model.pt` | Stage-1 IMAN | Stage-2 initialization and Stage-3 evaluation |
+| `stage2_model.pt` | Stage-2 Spatial Res | Independent spatial baseline |
+| `stage3_init.pt` | Stage-3 initialization | Exact reproduction of released Stage-3 training |
+| `stage3_model.pt` | Final MTRC-Net | Evaluation and inference |
+
+Checkpoint usage:
+
+- Evaluation and inference: use `stage3_model.pt`.
+- Reproduce the released Stage-3 training: use `stage3_init.pt` as the
+  initialization and keep `stage1_model.pt` available for IMAN weights.
+- Train Stage-3 on a new dataset: use your own Stage-2 checkpoint with
+  `allow_restoration_partial_load = True` and
+  `restoration_partial_load_allow = trc_head.`.
+- Train from scratch: run Stage-1, Stage-2, and Stage-3 in order.
+- `stage2_model.pt` is an independent Spatial Res checkpoint and is not the
+  initialization of the released `stage3_model.pt`.
 
 ## 3. Training
 
@@ -110,7 +123,7 @@ Training settings used in the paper:
 
 | Stage | Target | Patch size | Epochs |
 |---|---|---:|---:|
-| 1 | IMAN motion alignment | 320 x 320 | pretraining |
+| 1 | IMAN motion alignment | 320 x 320 | 400 |
 | 2 | Res + IBPD | 128 x 128 | 600 |
 | 3 | TRCM | 224 x 224 | 10 |
 
@@ -283,11 +296,15 @@ group is `trc_head`.
 
 ## 8. Citation
 
+The paper is currently under review. The author list and publication details
+will be updated when they are finalized.
+
 ```latex
 @article{MTRC-Net,
   title={MTRC-Net: Motion-Guided Temporal Residual Compensation Network for Large Contiguous Blind-Pixel Restoration in Infrared Images},
   author={Qin, Tiantian and others},
-  year={2026}
+  year={2026},
+  note={Manuscript under review}
 }
 ```
 
@@ -297,4 +314,5 @@ Our work is built upon [FMA-Net](https://github.com/KAIST-VICLab/FMA-Net).
 
 ## 10. License
 
-This project is released under the MIT License. See `LICENSE`.
+This project is released under the MIT License. See `LICENSE`. The copyright
+notice for FMA-Net-derived portions is retained in that file.
