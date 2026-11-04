@@ -43,13 +43,13 @@ The final restoration is obtained by applying the predicted residual only under 
 
 The complete numerical comparisons, ablation study, IBPD detection metrics, and real infrared no-reference results are provided in [Detailed Results](#detailed-results).
 
-<!-- When approved qualitative figures have been added to the repository, uncomment:
-### Qualitative Results
+### Large Contiguous Blind-Pixel Restoration (Q30)
 <p align="center">
-  <img src="figures/q30_comparison.png" width="95%" alt="Q30 comparison" />
+  <img src="figures/q30_comparison.png" width="95%" alt="Q30 restoration comparison" />
 </p>
+### Real Infrared Image Restoration
 <p align="center">
-  <img src="figures/real_infrared_comparison.png" width="95%" alt="Real infrared comparison" />
+  <img src="figures/real_infrared_comparison.png" width="95%" alt="Real infrared restoration results" />
 </p>
 -->
 
