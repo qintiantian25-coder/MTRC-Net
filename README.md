@@ -27,11 +27,11 @@ The framework contains four components:
 
 The final restoration is obtained by applying the predicted residual only under the compensation mask. The model uses the center frame and its four neighboring frames.
 
-<!-- When the approved paper architecture figure is added to this repository, uncomment:
+
 <p align="center">
   <img src="figures/mtrc_architecture.png" width="95%" alt="MTRC-Net architecture" />
 </p>
--->
+
 
 ### Highlights
 
