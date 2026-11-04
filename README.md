@@ -16,6 +16,10 @@
 
 ## Overview
 
+<p align="center">
+  <img src="figures/mtrc_architecture.png" width="95%" alt="MTRC-Net architecture" />
+</p>
+
 MTRC-Net addresses the limited valid spatial information available in **large contiguous blind-pixel blocks**. Rather than reconstructing the missing region using spatial context alone, it refines an initial estimate with signed residuals predicted from motion-aligned neighboring-frame observations.
 
 The framework contains four components:
@@ -26,11 +30,6 @@ The framework contains four components:
 - **IBPD** — independent blind-pixel detector that provides the mask restricting residual compensation to detected defective locations.
 
 The final restoration is obtained by applying the predicted residual only under the compensation mask. The model uses the center frame and its four neighboring frames.
-
-
-<p align="center">
-  <img src="figures/mtrc_architecture.png" width="95%" alt="MTRC-Net architecture" />
-</p>
 
 
 ### Highlights
