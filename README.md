@@ -1,46 +1,94 @@
-<h2 align="center">
-  MTRC-Net: Motion-Guided Temporal Residual Compensation Network for Large Contiguous Blind-Pixel Restoration in Infrared Images
-</h2>
+<div align="center">
 
-MTRC-Net restores blind pixels in infrared image sequences with a spatial
-reconstruction branch (Res), an inter-frame motion alignment network (IMAN), a
-temporal residual compensation module (TRCM), and an independent blind-pixel
-detector (IBPD).
+# MTRC-Net
 
-## 1. Quick start
+### Motion-Guided Temporal Residual Compensation Network for Large Contiguous Blind-Pixel Restoration in Infrared Images
 
-### Clone
+**Research code for large contiguous blind-pixel restoration in infrared sequences**
 
-```shell
+[Overview](#overview) · [Getting Started](#getting-started) · [Data](#data-preparation) · [Checkpoints](#model-checkpoints) · [Training](#training) · [Inference](#inference) · [Evaluation](#evaluation) · [Results](#detailed-results) · [Citation](#citation)
+
+</div>
+
+## Updates
+
+- **November 2026:** Initial MTRC-Net code and experiment documentation released. Dataset and model checkpoint downloads are not yet available.
+
+## Overview
+
+MTRC-Net addresses the limited valid spatial information available in **large contiguous blind-pixel blocks**. Rather than reconstructing the missing region using spatial context alone, it refines an initial estimate with signed residuals predicted from motion-aligned neighboring-frame observations.
+
+The framework contains four components:
+
+- **Res** — spatial reconstruction branch that provides the initial center-frame estimate.
+- **IMAN** — inter-frame motion alignment network that estimates motion correspondences.
+- **TRCM** — temporal residual compensation module that predicts position-dependent signed corrections from complementary neighboring-frame observations.
+- **IBPD** — independent blind-pixel detector that provides the mask restricting residual compensation to detected defective locations.
+
+The final restoration is obtained by applying the predicted residual only under the compensation mask. The model uses the center frame and its four neighboring frames.
+
+<!-- When the approved paper architecture figure is added to this repository, uncomment:
+<p align="center">
+  <img src="figures/mtrc_architecture.png" width="95%" alt="MTRC-Net architecture" />
+</p>
+-->
+
+### Highlights
+
+| Evaluation setting | Reported result |
+|:---|---:|
+| General dataset — full-image PSNR | **42.806 dB** |
+| General dataset — blind-pixel PSNR | **29.217 dB** |
+| Q30 — full-image PSNR | **32.840 dB** |
+| Q30 — gain over Spatial Res | **+3.460 dB** |
+
+The complete numerical comparisons, ablation study, IBPD detection metrics, and real infrared no-reference results are provided in [Detailed Results](#detailed-results).
+
+<!-- When approved qualitative figures have been added to the repository, uncomment:
+### Qualitative Results
+<p align="center">
+  <img src="figures/q30_comparison.png" width="95%" alt="Q30 comparison" />
+</p>
+<p align="center">
+  <img src="figures/real_infrared_comparison.png" width="95%" alt="Real infrared comparison" />
+</p>
+-->
+
+## Getting Started
+
+### Installation
+
+```bash
 git clone https://github.com/qintiantian25-coder/MTRC-Net.git
 cd MTRC-Net
-```
-
-### Setup
-
-```shell
 conda create -n mtrc python=3.11
 conda activate mtrc
 pip install -r requirements.txt
 ```
 
-### Download
+### Resources and current availability
 
-Datasets and pretrained checkpoints will be made available through GitHub
-Releases:
+The source code and configuration files are available in this repository. **Simulated datasets and pretrained model checkpoints have not yet been released.** They are planned for [GitHub Releases](https://github.com/qintiantian25-coder/MTRC-Net/releases), subject to the final release arrangements.
 
-```text
-https://github.com/qintiantian25-coder/MTRC-Net/releases
+Consequently, the commands below require either authorized local datasets and checkpoints or weights trained by the user. Their full end-to-end reproducibility has not yet been verified in a clean environment.
+
+### Basic commands
+
+```bash
+# Final MTRC-Net inference (requires a checkpoint and configured input)
+python main.py --infer --config_path ./stage3.cfg
+
+# Inference + quantitative evaluation (requires test data and references)
+python main.py --evaluate --config_path ./stage3.cfg
 ```
 
-Until they are uploaded, place local files as described below. The repository
-does not track the datasets or `.pt` checkpoints.
+Configure paths in `stage3.cfg` before running either command. See the [Inference](#inference) and [Evaluation](#evaluation) sections for details.
 
-## 2. Data Preparation
+## Data Preparation
 
-The general dataset covers seven blind-pixel patterns: scattered, linear,
+Two simulated datasets are used in the paper. The **general dataset** covers seven blind-pixel patterns: scattered, linear,
 circular bright spots, localized irregular clusters, large contiguous clusters,
-cross-shaped clusters, and flickering pixels. The large-block dataset contains
+cross-shaped clusters, and flickering pixels. The **large contiguous blind-pixel dataset** contains
 four nested severity levels: Q06, Q12, Q18, and Q30 (6, 12, 18, and 30
 contiguous blind-pixel blocks).
 
@@ -80,7 +128,15 @@ x,y
 121,45
 ```
 
-Place the released checkpoints under `results/`:
+
+
+> **Availability:** These datasets are not included in this repository at present. The directory layout below is provided so that researchers with authorized local data can prepare their environment.
+
+## Model Checkpoints
+
+Place the checkpoints under `results/` **after they become available**:
+
+
 
 ```shell
 results/
@@ -94,22 +150,22 @@ results/
 |---|---|---|
 | `stage1_model.pt` | Stage-1 IMAN | Stage-2 initialization and Stage-3 evaluation |
 | `stage2_model.pt` | Stage-2 Spatial Res | Independent spatial baseline |
-| `stage3_init.pt` | Stage-3 initialization | Exact reproduction of released Stage-3 training |
+| `stage3_init.pt` | Stage-3 initialization | Initialization for the paper's Stage-3 training |
 | `stage3_model.pt` | Final MTRC-Net | Evaluation and inference |
 
 Checkpoint usage:
 
 - Evaluation and inference: use `stage3_model.pt`.
-- Reproduce the released Stage-3 training: use `stage3_init.pt` as the
+- Follow the paper's Stage-3 training setup: use `stage3_init.pt` as the
   initialization and keep `stage1_model.pt` available for IMAN weights.
 - Train Stage-3 on a new dataset: use your own Stage-2 checkpoint with
   `allow_restoration_partial_load = True` and
-  `restoration_partial_load_allow = trc_head.`.
-- Train from scratch: run Stage-1, Stage-2, and Stage-3 in order.
+  `restoration_partial_load_allow = trc_head.`
+- Train a new model: run Stage-1 and Stage-2 first, then update the Stage-3 initialization settings to point to your own checkpoint before Stage-3 training.
 - `stage2_model.pt` is an independent Spatial Res checkpoint and is not the
-  initialization of the released `stage3_model.pt`.
+  initialization of the paper's `stage3_model.pt`.
 
-## 3. Training
+## Training
 
 The three cfgs read `[training] pipeline_stage = 1/2/3` from `main.py`:
 
@@ -119,7 +175,7 @@ python main.py --train --config_path ./stage2.cfg
 python main.py --train --config_path ./stage3.cfg
 ```
 
-Training settings used in the paper:
+Training configuration:
 
 | Stage | Target | Patch size | Epochs |
 |---|---|---:|---:|
@@ -127,9 +183,7 @@ Training settings used in the paper:
 | 2 | Res + IBPD | 128 x 128 | 600 |
 | 3 | TRCM | 224 x 224 | 10 |
 
-Edit `[training] dataset_path` in the cfgs to use another dataset. The released
-Stage-3 model uses `results/stage3_init.pt` as its initialization; running the
-full chain from scratch produces a new model.
+Edit `[training] dataset_path` in the cfgs to use another dataset. The **paper's Stage-3 configuration** uses `results/stage3_init.pt` as its initialization. If you train Stage-1 and Stage-2 yourself, update the Stage-3 initialization fields before running Stage-3; the default configuration does not automatically pick up your newly trained Stage-2 checkpoint.
 
 Training outputs:
 
@@ -139,39 +193,7 @@ results/stage2_train/model_stage2/
 results/stage3_train/model_stage2/
 ```
 
-## 4. Testing and Evaluation
-
-Generate the Stage-3 outputs and compute the metrics in one command:
-
-```shell
-python main.py --evaluate --config_path ./stage3.cfg
-```
-
-All paths are configured in `[evaluation]` in `stage3.cfg`:
-
-| Key | Meaning |
-|---|---|
-| `checkpoint` | Checkpoint used for inference |
-| `data_root` | Dataset root, default `./data_block_v1` |
-| `output_dir` | Restored images |
-| `gt_dir` | Ground-truth sharp images |
-| `input_dir` | Input blurred images |
-| `mask_dir` | Blind-pixel masks |
-| `save_dir` | CSV metrics |
-| `threshold` | Full-image operable-pixel threshold |
-| `blind_thresholds` | Blind operable-pixel thresholds |
-
-If the restored images already exist in `output_dir`, inference is skipped and
-only the metrics are computed. To force regeneration, remove `output_dir`
-first.
-
-The training-side test loop is also available:
-
-```shell
-python main.py --test --config_path ./stage3.cfg
-```
-
-## 5. Inference
+## Inference
 
 Run inference with one command:
 
@@ -198,9 +220,39 @@ a sequence. Single-image inference writes the restored image and a
 `_restored_detect.png` mask; sequence inference writes restored frames,
 detection maps, and side-by-side comparisons.
 
-## 6. Experimental Results
+## Evaluation
 
-### 6.1 General blind-pixel dataset
+Generate the Stage-3 outputs and compute the metrics in one command:
+
+```shell
+python main.py --evaluate --config_path ./stage3.cfg
+```
+
+All paths are configured in `[evaluation]` in `stage3.cfg`:
+
+| Key | Meaning |
+|---|---|
+| `checkpoint` | Checkpoint used for inference |
+| `data_root` | Dataset root, default `./data_block_v1` |
+| `output_dir` | Restored images |
+| `gt_dir` | Ground-truth sharp images |
+| `input_dir` | Input blurred images |
+| `mask_dir` | Blind-pixel masks |
+| `save_dir` | CSV metrics |
+| `threshold` | Full-image operable-pixel threshold |
+| `blind_thresholds` | Blind operable-pixel thresholds |
+
+If restored PNGs already exist in `output_dir`, inference is skipped and only metrics are computed. **Check that the existing predictions belong to the intended model and test set.** To regenerate predictions, first move or clear that output directory after backing up any needed results.
+
+The training-side test loop is also available:
+
+```shell
+python main.py --test --config_path ./stage3.cfg
+```
+
+## Detailed Results
+
+### General blind-pixel dataset
 
 | Model | PSNR (dB) | SSIM | Blind MAE | Blind RMSE | Blind PSNR (dB) | OR@5 (%) | OR@10 (%) | OR@20 (%) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -215,7 +267,7 @@ detection maps, and side-by-side comparisons.
 | Spatial Res | 41.967 | 0.9968 | 2.224 | 9.343 | 28.722 | 92.30 | 94.88 | 97.00 |
 | **MTRC-Net** | **42.806** | **0.9976** | **1.973** | **8.825** | **29.217** | **92.96** | **95.59** | **97.53** |
 
-### 6.2 Large contiguous blind-pixel dataset
+### Large contiguous blind-pixel dataset
 
 Full-image PSNR (dB):
 
@@ -232,7 +284,7 @@ Full-image PSNR (dB):
 
 Regional PSNR under Q30 (dB):
 
-| Model | Interior | Depth 2-4 | Depth 4-6 | Depth >= 6 | Boundary |
+| Model | Interior | Depth 2–4 | Depth 4–6 | Depth ≥ 6 | Boundary |
 |---|---:|---:|---:|---:|---:|
 | Input | 5.286 | 5.220 | 5.306 | 5.352 | 5.242 |
 | SwinIR | 12.418 | 18.247 | 14.131 | 9.076 | 24.867 |
@@ -243,22 +295,22 @@ Regional PSNR under Q30 (dB):
 | Spatial Res | 13.951 | 18.397 | 14.213 | 11.357 | 24.986 |
 | **MTRC-Net** | **17.166** | **20.651** | **17.295** | **14.895** | **26.147** |
 
-### 6.3 Ablation
+### Ablation: motion alignment
 
-| Model | PSNR | Interior | Depth 2-4 | Depth 4-6 | Depth >= 6 | Boundary |
+| Model | PSNR | Interior | Depth 2–4 | Depth 4–6 | Depth ≥ 6 | Boundary |
 |---|---:|---:|---:|---:|---:|---:|
 | Spatial Res | 29.380 | 13.951 | 18.397 | 14.213 | 11.357 | 24.986 |
 | Without Motion Alignment | 28.684 | 13.059 | 17.782 | 13.522 | 10.328 | 24.613 |
 | **MTRC-Net** | **32.840** | **17.166** | **20.651** | **17.295** | **14.895** | **26.147** |
 
-### 6.4 Blind-pixel detection
+### Blind-pixel detection
 
 | Dataset | Precision (%) | Recall (%) | F1-score (%) |
 |---|---:|---:|---:|
 | General | 94.70 | 99.70 | 97.14 |
 | Q30 | 97.04 | 99.29 | 98.15 |
 
-### 6.5 Real infrared images
+### Real infrared images
 
 | Method | R5 (%) | R10 (%) | R20 (%) | R30 (%) | R50 (%) | LocalStd |
 |---|---:|---:|---:|---:|---:|---:|
@@ -273,14 +325,14 @@ Regional PSNR under Q30 (dB):
 | Spatial Res | 12.486 | 6.873 | 3.127 | 1.394 | 0.386 | 7.742 |
 | **MTRC-Net** | **11.637** | **6.284** | **2.784** | **1.218** | **0.329** | **7.619** |
 
-## 7. Using your own dataset
+## Using Your Own Dataset
 
 Set `[training] dataset_path` in the three cfgs to a dataset with the same
 `*_blur` / `*_sharp` / `*_mask` layout. A missing sharp frame in `train` or
 `val` is replaced by zeros, so check the dataset before training.
 
 For a new dataset, initialize Stage-3 from your own Stage-2 checkpoint instead
-of the released `stage3_init.pt`:
+of the paper-specific `stage3_init.pt`:
 
 ```ini
 [training]
@@ -294,25 +346,30 @@ save_dir                     = ./results/stage3_train
 The Stage-2 checkpoint contains Res + IBPD; the only missing Stage-3 tensor
 group is `trc_head`.
 
-## 8. Citation
+## FAQ and Notes
 
-The paper is currently under review. The author list and publication details
-will be updated when they are finalized.
+**Why are the dataset and checkpoint download links not active yet?**  
+They have not been uploaded to GitHub Releases. The README describes the planned release layout but does not claim the files are currently available.
 
-```latex
-@article{MTRC-Net,
-  title={MTRC-Net: Motion-Guided Temporal Residual Compensation Network for Large Contiguous Blind-Pixel Restoration in Infrared Images},
-  author={Qin, Tiantian and others},
-  year={2026},
-  note={Manuscript under review}
-}
-```
+**Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**  
+`stage2_model.pt` is provided as an independent Spatial Res baseline. The paper's Stage-3 training setup uses the separate `stage3_init.pt`. For a new training run, follow the [Using Your Own Dataset](#using-your-own-dataset) instructions instead of substituting the baseline checkpoint without checking its contents.
 
-## 9. Acknowledgement
+**Why does evaluation sometimes skip inference?**  
+The unified evaluation command reuses PNGs already present in the configured `output_dir`. Verify their provenance before comparing metrics or move them aside to regenerate results.
 
-Our work is built upon [FMA-Net](https://github.com/KAIST-VICLab/FMA-Net).
+**Can a single infrared image be processed?**  
+Yes. Configure `input_image` in `stage3.cfg`, and use `--infer`. Sequence processing is also supported through `input_dir` and the corresponding `mode` setting. See [Inference](#inference).
 
-## 10. License
+## Citation
 
-This project is released under the MIT License. See `LICENSE`. The copyright
-notice for FMA-Net-derived portions is retained in that file.
+The author list and publication information for the MTRC-Net manuscript are not yet finalized. A formal paper BibTeX entry will be added when these details are confirmed. Please do not treat this repository as an already published or accepted IEEE TGRS article.
+
+For the source code repository, use: [MTRC-Net on GitHub](https://github.com/qintiantian25-coder/MTRC-Net).
+
+## Acknowledgments
+
+This implementation builds upon [FMA-Net](https://github.com/KAIST-VICLab/FMA-Net). We acknowledge the authors of that project and retain the relevant copyright notice for FMA-Net-derived code.
+
+## License
+
+The repository contains an [MIT license](LICENSE). The original FMA-Net copyright notice is retained; please review the license and any upstream dependencies before redistributing modified code.
