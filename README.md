@@ -14,7 +14,6 @@
 
 - **November 4, 2026:** The General and Block-v1 datasets and four pretrained model checkpoints are now publicly available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 - **November 2026:** Initial MTRC-Net source code and experimental documentation released.
-- **Note:** Pretrained model checkpoints will be released separately.
 
 ## Overview
 
@@ -161,8 +160,6 @@ tar -xzf MTRC-Block-v1.tar.gz
 
 The archives will automatically create the `data/` and `data_block_v1/` directories required by the provided configurations.
 
-## Model Checkpoints
-
 
 ## Model Checkpoints
 
@@ -207,6 +204,7 @@ cd ..
 ### Verification
 
 The final MTRC-Net model was verified on 461 Q30 test frames using newly generated predictions. The pooled full-image PSNR was **32.840 dB**, consistent with the reported results.
+Note that `evaluation/evaluate.py` reports the mean per-image PSNR, whereas the reported Q30 full-image PSNR of 32.840 dB is calculated using pooled squared errors over all evaluated pixels.
 
 ## Training
 
@@ -385,9 +383,7 @@ allow_restoration_partial_load = True
 restoration_partial_load_allow = trc_head.
 save_dir                     = ./results/stage3_train
 ```
-
-The Stage-2 checkpoint contains Res + IBPD; the only missing Stage-3 tensor
-group is `trc_head`.
+This procedure uses a checkpoint obtained from a new Stage-2 training run, rather than the released `stage2_model.pt`, which contains Res-only weights extracted from the final model. Check checkpoint compatibility and the required partial-loading settings before starting Stage-3 training.
 
 ## FAQ and Notes
 
