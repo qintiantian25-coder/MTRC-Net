@@ -12,7 +12,9 @@
 
 ## Updates
 
-- **November 2026:** Initial MTRC-Net code and experiment documentation released. Dataset and model checkpoint downloads are not yet available.
+- **November 4, 2026:** The General and Block-v1 simulated infrared blind-pixel datasets are now available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+- **November 2026:** Initial MTRC-Net source code and experimental documentation released.
+- **Note:** Pretrained model checkpoints will be released separately.
 
 ## Overview
 
@@ -67,9 +69,18 @@ pip install -r requirements.txt
 
 ### Resources and current availability
 
-The source code and configuration files are available in this repository. **Simulated datasets and pretrained model checkpoints have not yet been released.** They are planned for [GitHub Releases](https://github.com/qintiantian25-coder/MTRC-Net/releases), subject to the final release arrangements.
+The source code, configuration files, and two simulated infrared blind-pixel datasets used in this work are publicly available.
 
-Consequently, the commands below require either authorized local datasets and checkpoints or weights trained by the user. Their full end-to-end reproducibility has not yet been verified in a clean environment.
+The datasets are distributed through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+
+| Resource | Description | Download |
+|---|---|---|
+| General Dataset | Seven types of simulated infrared blind-pixel degradation | [MTRC-General-v1.tar.gz](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/MTRC-General-v1.tar.gz) |
+| Block-v1 Dataset | Large contiguous blind-pixel degradation with Q06, Q12, Q18, and Q30 severity levels | [MTRC-Block-v1.tar.gz](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/MTRC-Block-v1.tar.gz) |
+| SHA256 Checksums | File integrity verification | [SHA256SUMS.txt](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/SHA256SUMS.txt) |
+
+**Pretrained model checkpoints will be made available in a future release.**
+
 
 ### Basic commands
 
@@ -129,7 +140,26 @@ x,y
 
 
 
-> **Availability:** These datasets are not included in this repository at present. The directory layout below is provided so that researchers with authorized local data can prepare their environment.
+### Download and Extraction
+
+Download both datasets from [Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+
+Place the two archives and `SHA256SUMS.txt` in the root directory of the MTRC-Net repository.
+
+Verify file integrity:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+Extract the datasets:
+
+```bash
+tar -xzf MTRC-General-v1.tar.gz
+tar -xzf MTRC-Block-v1.tar.gz
+```
+
+The archives will automatically create the `data/` and `data_block_v1/` directories required by the provided configurations.
 
 ## Model Checkpoints
 
@@ -347,8 +377,12 @@ group is `trc_head`.
 
 ## FAQ and Notes
 
-**Why are the dataset and checkpoint download links not active yet?**  
-They have not been uploaded to GitHub Releases. The README describes the planned release layout but does not claim the files are currently available.
+
+**Where can I download the datasets?**  
+Both the General and Block-v1 datasets are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). Download the corresponding archives and follow the instructions in [Data Preparation](#data-preparation).
+
+**Are pretrained model checkpoints available?**  
+Not yet. The datasets and source code are publicly available, while pretrained model checkpoints will be provided separately. The final MTRC-Net checkpoint is required to reproduce the paper's pretrained-model inference and evaluation results.
 
 **Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**  
 `stage2_model.pt` is provided as an independent Spatial Res baseline. The paper's Stage-3 training setup uses the separate `stage3_init.pt`. For a new training run, follow the [Using Your Own Dataset](#using-your-own-dataset) instructions instead of substituting the baseline checkpoint without checking its contents.
@@ -361,9 +395,13 @@ Yes. Configure `input_image` in `stage3.cfg`, and use `--infer`. Sequence proces
 
 ## Citation
 
-The author list and publication information for the MTRC-Net manuscript are not yet finalized. A formal paper BibTeX entry will be added when these details are confirmed. Please do not treat this repository as an already published or accepted IEEE TGRS article.
+The MTRC-Net manuscript is currently being prepared for submission to IEEE Transactions on Geoscience and Remote Sensing (TGRS).
 
-For the source code repository, use: [MTRC-Net on GitHub](https://github.com/qintiantian25-coder/MTRC-Net).
+**Authors:** Tiantian Qin, Haixin Jiang, Dandan Li, and Peng Rao.
+
+A formal BibTeX citation will be provided when publication information becomes available.
+
+If you use this repository or its datasets in your research, please acknowledge the MTRC-Net project and link to the [official repository](https://github.com/qintiantian25-coder/MTRC-Net).
 
 ## Acknowledgments
 
