@@ -52,7 +52,6 @@ The complete numerical comparisons, ablation study, IBPD detection metrics, and 
 <p align="center">
   <img src="figures/real_infrared_comparison.png" width="95%" alt="Real infrared restoration results" />
 </p>
--->
 
 ## Getting Started
 
