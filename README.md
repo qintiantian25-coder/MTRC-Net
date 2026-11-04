@@ -12,7 +12,7 @@
 
 ## Updates
 
-- **November 4, 2026:** The General and Block-v1 simulated infrared blind-pixel datasets are now available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+- **November 4, 2026:** The General and Block-v1 datasets and four pretrained model checkpoints are now publicly available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 - **November 2026:** Initial MTRC-Net source code and experimental documentation released.
 - **Note:** Pretrained model checkpoints will be released separately.
 
@@ -79,7 +79,7 @@ The datasets are distributed through [GitHub Release v1.0.0](https://github.com/
 | Block-v1 Dataset | Large contiguous blind-pixel degradation with Q06, Q12, Q18, and Q30 severity levels | [MTRC-Block-v1.tar.gz](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/MTRC-Block-v1.tar.gz) |
 | SHA256 Checksums | File integrity verification | [SHA256SUMS.txt](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/SHA256SUMS.txt) |
 
-**Pretrained model checkpoints will be made available in a future release.**
+The pretrained model checkpoints are also publicly available in [Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). See [Model Checkpoints](#model-checkpoints) for download links and usage instructions.
 
 
 ### Basic commands
@@ -163,11 +163,23 @@ The archives will automatically create the `data/` and `data_block_v1/` director
 
 ## Model Checkpoints
 
-Place the checkpoints under `results/` **after they become available**:
 
+## Model Checkpoints
 
+Four pretrained model checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 
-```shell
+| Checkpoint | Description | Download |
+|---|---|---|
+| `stage1_model.pt` | Pretrained IMAN motion alignment model | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage1_model.pt) |
+| `stage2_model.pt` | Res-only weights extracted from the final model for Spatial Res baseline evaluation | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage2_model.pt) |
+| `stage3_init.pt` | Full-model initialization from the legacy Block-v1 recipe E10 | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage3_init.pt) |
+| `stage3_model.pt` | Final MTRC-Net checkpoint for inference and evaluation | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage3_model.pt) |
+
+### Setup
+
+Download the checkpoints and place them in the `results/` directory:
+
+```text
 results/
 ├── stage1_model.pt
 ├── stage2_model.pt
@@ -175,24 +187,26 @@ results/
 └── stage3_model.pt
 ```
 
-| Checkpoint | Role | Used by |
-|---|---|---|
-| `stage1_model.pt` | Stage-1 IMAN | Stage-2 initialization and Stage-3 evaluation |
-| `stage2_model.pt` | Stage-2 Spatial Res | Independent spatial baseline |
-| `stage3_init.pt` | Stage-3 initialization | Initialization for the paper's Stage-3 training |
-| `stage3_model.pt` | Final MTRC-Net | Evaluation and inference |
+Download [SHA256SUMS-models.txt](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/SHA256SUMS-models.txt) into the same directory and verify the files:
 
-Checkpoint usage:
+```bash
+cd results
+sha256sum -c SHA256SUMS-models.txt
+cd ..
+```
 
-- Evaluation and inference: use `stage3_model.pt`.
-- Follow the paper's Stage-3 training setup: use `stage3_init.pt` as the
-  initialization and keep `stage1_model.pt` available for IMAN weights.
-- Train Stage-3 on a new dataset: use your own Stage-2 checkpoint with
-  `allow_restoration_partial_load = True` and
-  `restoration_partial_load_allow = trc_head.`
-- Train a new model: run Stage-1 and Stage-2 first, then update the Stage-3 initialization settings to point to your own checkpoint before Stage-3 training.
-- `stage2_model.pt` is an independent Spatial Res checkpoint and is not the
-  initialization of the paper's `stage3_model.pt`.
+### Checkpoint Usage
+
+- **Final inference and evaluation:** Use `stage3_model.pt`. The provided evaluation pipeline also loads `stage1_model.pt` and `stage3_init.pt`.
+- **Spatial Res baseline:** `stage2_model.pt` contains the extracted spatial reconstruction weights. It is not an independently trained Stage-2 checkpoint.
+- **Stage-3 training:** Use `stage3_init.pt` as initialization and `stage1_model.pt` for IMAN weights.
+- **Training from scratch:** Run Stage-1 and Stage-2 first, then initialize Stage-3 from your own Stage-2 checkpoint using the configuration instructions below.
+
+**Checkpoint provenance:** The released checkpoints do not represent a strictly sequential three-stage training history. In particular, `stage3_init.pt` originates from the legacy Block-v1 training recipe, while `stage2_model.pt` contains Res-only weights extracted from the final model.
+
+### Verification
+
+The final MTRC-Net model was verified on 461 Q30 test frames using newly generated predictions. The pooled full-image PSNR was **32.840 dB**, consistent with the reported results.
 
 ## Training
 
@@ -381,11 +395,12 @@ group is `trc_head`.
 **Where can I download the datasets?**  
 Both the General and Block-v1 datasets are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). Download the corresponding archives and follow the instructions in [Data Preparation](#data-preparation).
 
+
 **Are pretrained model checkpoints available?**  
-Not yet. The datasets and source code are publicly available, while pretrained model checkpoints will be provided separately. The final MTRC-Net checkpoint is required to reproduce the paper's pretrained-model inference and evaluation results.
+Yes. All four checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). For final inference and evaluation, follow the instructions in [Model Checkpoints](#model-checkpoints).
 
 **Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**  
-`stage2_model.pt` is provided as an independent Spatial Res baseline. The paper's Stage-3 training setup uses the separate `stage3_init.pt`. For a new training run, follow the [Using Your Own Dataset](#using-your-own-dataset) instructions instead of substituting the baseline checkpoint without checking its contents.
+`stage2_model.pt` contains Res-only weights extracted from the final MTRC-Net checkpoint for baseline evaluation. The paper's Stage-3 training uses the separate `stage3_init.pt`, which originates from the legacy Block-v1 recipe. For training on a new dataset, initialize Stage-3 from your own Stage-2 checkpoint as described in [Using Your Own Dataset](#using-your-own-dataset).
 
 **Why does evaluation sometimes skip inference?**  
 The unified evaluation command reuses PNGs already present in the configured `output_dir`. Verify their provenance before comparing metrics or move them aside to regenerate results.
