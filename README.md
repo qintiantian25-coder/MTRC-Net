@@ -47,6 +47,7 @@ The complete numerical comparisons, ablation study, IBPD detection metrics, and 
 <p align="center">
   <img src="figures/q30_comparison.png" width="95%" alt="Q30 restoration comparison" />
 </p>
+
 ### Real Infrared Image Restoration
 <p align="center">
   <img src="figures/real_infrared_comparison.png" width="95%" alt="Real infrared restoration results" />
