@@ -12,7 +12,8 @@
 
 ## Updates
 
-- **November 2026:** Initial MTRC-Net code and experiment documentation released. Dataset and model checkpoint downloads are not yet available.
+- **November 4, 2026:** The General and Block-v1 datasets and four pretrained model checkpoints are now publicly available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+- **November 2026:** Initial MTRC-Net source code and experimental documentation released.
 
 ## Overview
 
@@ -67,9 +68,18 @@ pip install -r requirements.txt
 
 ### Resources and current availability
 
-The source code and configuration files are available in this repository. **Simulated datasets and pretrained model checkpoints have not yet been released.** They are planned for [GitHub Releases](https://github.com/qintiantian25-coder/MTRC-Net/releases), subject to the final release arrangements.
+The source code, configuration files, and two simulated infrared blind-pixel datasets used in this work are publicly available.
 
-Consequently, the commands below require either authorized local datasets and checkpoints or weights trained by the user. Their full end-to-end reproducibility has not yet been verified in a clean environment.
+The datasets are distributed through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+
+| Resource | Description | Download |
+|---|---|---|
+| General Dataset | Seven types of simulated infrared blind-pixel degradation | [MTRC-General-v1.tar.gz](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/MTRC-General-v1.tar.gz) |
+| Block-v1 Dataset | Large contiguous blind-pixel degradation with Q06, Q12, Q18, and Q30 severity levels | [MTRC-Block-v1.tar.gz](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/MTRC-Block-v1.tar.gz) |
+| SHA256 Checksums | File integrity verification | [SHA256SUMS.txt](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/SHA256SUMS.txt) |
+
+The pretrained model checkpoints are also publicly available in [Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). See [Model Checkpoints](#model-checkpoints) for download links and usage instructions.
+
 
 ### Basic commands
 
@@ -129,15 +139,92 @@ x,y
 
 
 
-> **Availability:** These datasets are not included in this repository at present. The directory layout below is provided so that researchers with authorized local data can prepare their environment.
+### Download and Extraction
+
+Download both datasets from [Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
+
+Place the two archives and `SHA256SUMS.txt` in the root directory of the MTRC-Net repository.
+
+Verify file integrity:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+Extract the datasets:
+
+```bash
+tar -xzf MTRC-General-v1.tar.gz
+tar -xzf MTRC-Block-v1.tar.gz
+```
+
+The archives will automatically create the `data/` and `data_block_v1/` directories required by the provided configurations.
+
+
+### Directory initialization after cloning
+
+Empty directories are not tracked by Git, so a fresh clone does not contain
+`data/`, `data_block_v1/`, or `results/`. The dataset archives create `data/`
+and `data_block_v1/` when extracted. Create the checkpoint directory before
+downloading model weights:
+
+```bash
+mkdir -p results
+```
+
+For a source-only or custom-data setup, initialize all default directories:
+
+```bash
+mkdir -p data data_block_v1 results
+```
+
+### Data Generation
+
+The simulated datasets can also be regenerated from sharp sequences with the
+scripts under `simulation/`:
+
+```shell
+# 1) General dataset: dry-run first to inspect the plan; --apply copies sharp
+#    frames and synthesizes blur/mask data under ./data/{train,val,test}_{sharp,blur,mask}.
+python simulation/add_new_dataset.py --src /path/to/raw_sequences --dataset-root ./data --dry-run
+python simulation/add_new_dataset.py --src /path/to/raw_sequences --dataset-root ./data --apply
+
+# 2) Single-sequence general simulation from an existing sharp folder.
+python simulation/fangzhen_adaptive.py --data-root ./data --split test --seq 006
+
+# 3) Block-v1 dataset (Q06/Q12/Q18/Q30 nested severity levels) from ./data.
+python simulation/add_block_macrocompact_dataset.py \
+    --dataset-root ./data_block_v1 --formal-approved --severity --src-root ./data
+```
+
+Raw source sequences should be grayscale frames (640×512, or padded to 640×512
+by `add_new_dataset.py`). Generated data are written under the selected
+`dataset-root` and are ignored by Git.
+
 
 ## Model Checkpoints
 
-Place the checkpoints under `results/` **after they become available**:
+Four pretrained model checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 
+| Checkpoint | Description | Download |
+|---|---|---|
+| `stage1_model.pt` | Pretrained IMAN motion alignment model | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage1_model.pt) |
+| `stage2_model.pt` | Res-only weights extracted from the final model for Spatial Res baseline evaluation | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage2_model.pt) |
+| `stage3_init.pt` | Full-model initialization from the legacy Block-v1 recipe E10 | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage3_init.pt) |
+| `stage3_model.pt` | Final MTRC-Net checkpoint for inference and evaluation | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage3_model.pt) |
 
+### Setup
 
-```shell
+Create the checkpoint directory first (empty directories are not tracked by
+Git):
+
+```bash
+mkdir -p results
+```
+
+Download the checkpoints and place them in the `results/` directory:
+
+```text
 results/
 ├── stage1_model.pt
 ├── stage2_model.pt
@@ -145,24 +232,27 @@ results/
 └── stage3_model.pt
 ```
 
-| Checkpoint | Role | Used by |
-|---|---|---|
-| `stage1_model.pt` | Stage-1 IMAN | Stage-2 initialization and Stage-3 evaluation |
-| `stage2_model.pt` | Stage-2 Spatial Res | Independent spatial baseline |
-| `stage3_init.pt` | Stage-3 initialization | Initialization for the paper's Stage-3 training |
-| `stage3_model.pt` | Final MTRC-Net | Evaluation and inference |
+Download [SHA256SUMS-models.txt](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/SHA256SUMS-models.txt) into the same directory and verify the files:
 
-Checkpoint usage:
+```bash
+cd results
+sha256sum -c SHA256SUMS-models.txt
+cd ..
+```
 
-- Evaluation and inference: use `stage3_model.pt`.
-- Follow the paper's Stage-3 training setup: use `stage3_init.pt` as the
-  initialization and keep `stage1_model.pt` available for IMAN weights.
-- Train Stage-3 on a new dataset: use your own Stage-2 checkpoint with
-  `allow_restoration_partial_load = True` and
-  `restoration_partial_load_allow = trc_head.`
-- Train a new model: run Stage-1 and Stage-2 first, then update the Stage-3 initialization settings to point to your own checkpoint before Stage-3 training.
-- `stage2_model.pt` is an independent Spatial Res checkpoint and is not the
-  initialization of the paper's `stage3_model.pt`.
+### Checkpoint Usage
+
+- **Final inference and evaluation:** Use `stage3_model.pt`. The provided evaluation pipeline also loads `stage1_model.pt` and `stage3_init.pt`.
+- **Spatial Res baseline:** `stage2_model.pt` contains the extracted spatial reconstruction weights. It is not an independently trained Stage-2 checkpoint.
+- **Stage-3 training:** Use `stage3_init.pt` as initialization and `stage1_model.pt` for IMAN weights.
+- **Training from scratch:** Run Stage-1 and Stage-2 first, then initialize Stage-3 from your own Stage-2 checkpoint using the configuration instructions below.
+
+**Checkpoint provenance:** The released checkpoints do not represent a strictly sequential three-stage training history. In particular, `stage3_init.pt` originates from the legacy Block-v1 training recipe, while `stage2_model.pt` contains Res-only weights extracted from the final model.
+
+### Verification
+
+The final MTRC-Net model was verified on 461 Q30 test frames using newly generated predictions. The pooled full-image PSNR was **32.840 dB**, consistent with the reported results.
+Note that `evaluation/evaluate.py` reports the mean per-image PSNR, whereas the reported Q30 full-image PSNR of 32.840 dB is calculated using pooled squared errors over all evaluated pixels.
 
 ## Training
 
@@ -218,6 +308,13 @@ Set `input_image` for a single image, or leave it empty and set `input_dir` for
 a sequence. Single-image inference writes the restored image and a
 `_restored_detect.png` mask; sequence inference writes restored frames,
 detection maps, and side-by-side comparisons.
+
+
+For batch test-set inference, `evaluation/infer_blockv1_test_images.py` also
+supports the optional `--precision_mode {original_fp32,fast_fp32,fast_mixed}`
+argument (default `original_fp32`). `fast_fp32` is the B1 fast path and
+`fast_mixed` is the verified selective-FP16 C3 path, both implemented in
+`inference/mtrc_inference.py`.
 
 ## Evaluation
 
@@ -341,17 +438,23 @@ allow_restoration_partial_load = True
 restoration_partial_load_allow = trc_head.
 save_dir                     = ./results/stage3_train
 ```
-
-The Stage-2 checkpoint contains Res + IBPD; the only missing Stage-3 tensor
-group is `trc_head`.
+This procedure uses a checkpoint obtained from a new Stage-2 training run, rather than the released `stage2_model.pt`, which contains Res-only weights extracted from the final model. Check checkpoint compatibility and the required partial-loading settings before starting Stage-3 training.
 
 ## FAQ and Notes
 
-**Why are the dataset and checkpoint download links not active yet?**  
-They have not been uploaded to GitHub Releases. The README describes the planned release layout but does not claim the files are currently available.
 
-**Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**  
-`stage2_model.pt` is provided as an independent Spatial Res baseline. The paper's Stage-3 training setup uses the separate `stage3_init.pt`. For a new training run, follow the [Using Your Own Dataset](#using-your-own-dataset) instructions instead of substituting the baseline checkpoint without checking its contents.
+**Where can I download the datasets?**
+
+Both the General and Block-v1 datasets are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). Download the corresponding archives and follow the instructions in [Data Preparation](#data-preparation).
+
+
+**Are pretrained model checkpoints available?**
+
+Yes. All four checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). For final inference and evaluation, follow the instructions in [Model Checkpoints](#model-checkpoints).
+
+**Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**
+
+`stage2_model.pt` contains Res-only weights extracted from the final MTRC-Net checkpoint for baseline evaluation. The paper's Stage-3 training uses the separate `stage3_init.pt`, which originates from the legacy Block-v1 recipe. For training on a new dataset, initialize Stage-3 from your own Stage-2 checkpoint as described in [Using Your Own Dataset](#using-your-own-dataset).
 
 **Why does evaluation sometimes skip inference?**  
 The unified evaluation command reuses PNGs already present in the configured `output_dir`. Verify their provenance before comparing metrics or move them aside to regenerate results.
@@ -361,9 +464,13 @@ Yes. Configure `input_image` in `stage3.cfg`, and use `--infer`. Sequence proces
 
 ## Citation
 
-The author list and publication information for the MTRC-Net manuscript are not yet finalized. A formal paper BibTeX entry will be added when these details are confirmed. Please do not treat this repository as an already published or accepted IEEE TGRS article.
+The MTRC-Net manuscript is currently being prepared for submission to IEEE Transactions on Geoscience and Remote Sensing (TGRS).
 
-For the source code repository, use: [MTRC-Net on GitHub](https://github.com/qintiantian25-coder/MTRC-Net).
+**Authors:** Tiantian Qin, Haixin Jiang, Dandan Li, and Peng Rao.
+
+A formal BibTeX citation will be provided when publication information becomes available.
+
+If you use this repository or its datasets in your research, please acknowledge the MTRC-Net project and link to the [official repository](https://github.com/qintiantian25-coder/MTRC-Net).
 
 ## Acknowledgments
 

@@ -5,7 +5,6 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
-sys.path.insert(0, '/root/Qtt/FGAF-Net')
 
 from models.model import (                                    # noqa: E402
     IMAN, BRNet, DynamicDownsampling, DynamicFiltering, ImageBWarp, MGAFNet,
