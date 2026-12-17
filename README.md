@@ -12,6 +12,7 @@
 
 ## Updates
 
+- **December 17, 2026:** Updated the standalone MTRC-Net implementation with portable training, inference, evaluation, and data generation pipelines. Selective mixed-precision inference is now enabled by default for practical infrared image restoration, while the original FP32 mode remains the default for formal evaluation.
 - **November 4, 2026:** The General and Block-v1 datasets and four pretrained model checkpoints are now publicly available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 - **November 2026:** Initial MTRC-Net source code and experimental documentation released.
 
@@ -42,7 +43,7 @@ The final restoration is obtained by applying the predicted residual only under 
 | Q30 — full-image PSNR | **32.840 dB** |
 | Q30 — gain over Spatial Res | **+3.460 dB** |
 
-The complete numerical comparisons, ablation study, IBPD detection metrics, and real infrared no-reference results are provided in [Detailed Results](#detailed-results).
+Selected quantitative comparisons, ablation results, IBPD detection metrics, and real infrared no-reference results are provided in [Detailed Results](#detailed-results).
 
 ### Large Contiguous Blind-Pixel Restoration (Q30)
 <p align="center">
@@ -254,6 +255,8 @@ cd ..
 The final MTRC-Net model was verified on 461 Q30 test frames using newly generated predictions. The pooled full-image PSNR was **32.840 dB**, consistent with the reported results.
 Note that `evaluation/evaluate.py` reports the mean per-image PSNR, whereas the reported Q30 full-image PSNR of 32.840 dB is calculated using pooled squared errors over all evaluated pixels.
 
+The numerical tables below present the reported manuscript results. The checkpoint verification described above specifically establishes reproducibility of the final MTRC-Net result on Q30 and should not be interpreted as verification of every historical experiment or baseline using the released checkpoints. In particular, the historical General and Spatial Res rows in the tables below are reported manuscript results, and the released checkpoints do not reproduce every one of them; `stage2_model.pt` is a Res-only extraction from `stage3_model.pt`, not the historical Spatial Res checkpoint.
+
 ## Training
 
 The three cfgs read `[training] pipeline_stage = 1/2/3` from `main.py`:
@@ -325,6 +328,26 @@ supports the optional `--precision_mode {original_fp32,fast_fp32,fast_mixed}`
 argument (default `original_fp32`). `fast_fp32` is the B1 fast path and
 `fast_mixed` is the verified selective-FP16 C3 path, both implemented in
 `inference/mtrc_inference.py`.
+
+### Inference Efficiency
+
+The three inference modes trade implementation cost against numerical fidelity:
+
+- `original_fp32` is the original full-precision forward path and the default for formal evaluation.
+- `fast_fp32` is the optimized FP32 inference path (B1), preserving FP32 arithmetic.
+- `fast_mixed` is the selective mixed-precision path (C3) and the default for practical inference.
+
+The values below are from the archived EXP-06-Final formal report, measured with an NVIDIA RTX PRO 6000 Blackwell Workstation Edition GPU using five-frame input at 512×640 resolution (batch size 1):
+
+| Inference mode | Time per output frame | Peak allocated GPU memory |
+|---|---:|---:|
+| Original FP32 (`original_fp32`) | 2.312 s | 19.29 GiB |
+| Fast FP32 (`fast_fp32`, B1) | 1.756 s | 19.36 GiB |
+| Selective mixed precision (`fast_mixed`, C3) | 1.118 s | 11.16 GiB |
+
+Compared with the original FP32 implementation, selective mixed-precision inference reduces runtime by approximately 51.6% and peak allocated GPU memory by 42.2%. Compared with the optimized FP32 path (B1), it further reduces runtime by 36.3% and peak allocated GPU memory by 42.4%, with a pooled full-image PSNR reduction of only 0.000572 dB (from 32.840157 dB to 32.839585 dB) over 461 Q30 test frames.
+
+Actual runtime and memory consumption depend on the hardware, image resolution, batch size, and software environment.
 
 ## Evaluation
 
@@ -475,9 +498,11 @@ Yes. Configure `input_image` in `stage3.cfg`, and use `--infer`. Sequence proces
 
 ## Citation
 
-The MTRC-Net manuscript is currently being prepared for submission to IEEE Transactions on Geoscience and Remote Sensing (TGRS).
+The MTRC-Net manuscript has been submitted to the IEEE Journal of Selected Topics in Applied Earth Observations and Remote Sensing (J-STARS).
 
-**Authors:** Tiantian Qin, Haixin Jiang, Dandan Li, and Peng Rao.
+**Title:** MTRC-Net: Motion-Guided Temporal Residual Compensation Network for Large Contiguous Blind-Pixel Restoration in Infrared Images
+
+**Authors:** Tiantian Qin, Zifei Yu, Haixin Jiang, Dandan Li, and Peng Rao.
 
 A formal BibTeX citation will be provided when publication information becomes available.
 
