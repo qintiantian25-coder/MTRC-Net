@@ -161,6 +161,47 @@ tar -xzf MTRC-Block-v1.tar.gz
 The archives will automatically create the `data/` and `data_block_v1/` directories required by the provided configurations.
 
 
+### Directory initialization after cloning
+
+Empty directories are not tracked by Git, so a fresh clone does not contain
+`data/`, `data_block_v1/`, or `results/`. The dataset archives create `data/`
+and `data_block_v1/` when extracted. Create the checkpoint directory before
+downloading model weights:
+
+```bash
+mkdir -p results
+```
+
+For a source-only or custom-data setup, initialize all default directories:
+
+```bash
+mkdir -p data data_block_v1 results
+```
+
+### Data Generation
+
+The simulated datasets can also be regenerated from sharp sequences with the
+scripts under `simulation/`:
+
+```shell
+# 1) General dataset: dry-run first to inspect the plan; --apply copies sharp
+#    frames and synthesizes blur/mask data under ./data/{train,val,test}_{sharp,blur,mask}.
+python simulation/add_new_dataset.py --src /path/to/raw_sequences --dataset-root ./data --dry-run
+python simulation/add_new_dataset.py --src /path/to/raw_sequences --dataset-root ./data --apply
+
+# 2) Single-sequence general simulation from an existing sharp folder.
+python simulation/fangzhen_adaptive.py --data-root ./data --split test --seq 006
+
+# 3) Block-v1 dataset (Q06/Q12/Q18/Q30 nested severity levels) from ./data.
+python simulation/add_block_macrocompact_dataset.py \
+    --dataset-root ./data_block_v1 --formal-approved --severity --src-root ./data
+```
+
+Raw source sequences should be grayscale frames (640×512, or padded to 640×512
+by `add_new_dataset.py`). Generated data are written under the selected
+`dataset-root` and are ignored by Git.
+
+
 ## Model Checkpoints
 
 Four pretrained model checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
@@ -173,6 +214,13 @@ Four pretrained model checkpoints are available in [GitHub Release v1.0.0](https
 | `stage3_model.pt` | Final MTRC-Net checkpoint for inference and evaluation | [Download](https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v1.0.0/stage3_model.pt) |
 
 ### Setup
+
+Create the checkpoint directory first (empty directories are not tracked by
+Git):
+
+```bash
+mkdir -p results
+```
 
 Download the checkpoints and place them in the `results/` directory:
 
@@ -260,6 +308,13 @@ Set `input_image` for a single image, or leave it empty and set `input_dir` for
 a sequence. Single-image inference writes the restored image and a
 `_restored_detect.png` mask; sequence inference writes restored frames,
 detection maps, and side-by-side comparisons.
+
+
+For batch test-set inference, `evaluation/infer_blockv1_test_images.py` also
+supports the optional `--precision_mode {original_fp32,fast_fp32,fast_mixed}`
+argument (default `original_fp32`). `fast_fp32` is the B1 fast path and
+`fast_mixed` is the verified selective-FP16 C3 path, both implemented in
+`inference/mtrc_inference.py`.
 
 ## Evaluation
 
@@ -388,14 +443,17 @@ This procedure uses a checkpoint obtained from a new Stage-2 training run, rathe
 ## FAQ and Notes
 
 
-**Where can I download the datasets?**  
+**Where can I download the datasets?**
+
 Both the General and Block-v1 datasets are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). Download the corresponding archives and follow the instructions in [Data Preparation](#data-preparation).
 
 
-**Are pretrained model checkpoints available?**  
+**Are pretrained model checkpoints available?**
+
 Yes. All four checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0). For final inference and evaluation, follow the instructions in [Model Checkpoints](#model-checkpoints).
 
-**Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**  
+**Why is `stage2_model.pt` not used to initialize the paper-specific Stage-3 model?**
+
 `stage2_model.pt` contains Res-only weights extracted from the final MTRC-Net checkpoint for baseline evaluation. The paper's Stage-3 training uses the separate `stage3_init.pt`, which originates from the legacy Block-v1 recipe. For training on a new dataset, initialize Stage-3 from your own Stage-2 checkpoint as described in [Using Your Own Dataset](#using-your-own-dataset).
 
 **Why does evaluation sometimes skip inference?**  

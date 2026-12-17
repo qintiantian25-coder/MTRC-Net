@@ -60,3 +60,42 @@ data_block_v1/
 data_mixed_v2/
 # Generalized Mixed-v2 路线的 train/val（2026-10-09 生成；该路线已 ABORTED，数据留作历史）
 data_mixed_v2_trainval/
+
+# ---------------------------------------------------------------------------
+# Cleanup (2026-12-17): future experimental / temporary assets must not enter Git.
+# Research assets were physically moved to the external archive; these patterns
+# only guard against accidental future commits of generated/experimental files.
+# ---------------------------------------------------------------------------
+EXP*/
+jstars_revision/
+REAL_DATA_RESULTS/
+YD12000*/
+LWIR_test/
+LWIR_test.rar
+*.rar
+
+# Logs and run outputs
+logs/
+log/
+runs/
+outputs/
+wandb/
+checkpoints/
+weights/
+*.log
+*.npy
+*.npz
+*.mat
+*.onnx
+*.engine
+
+# Python / editor / system caches and temporary files
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.DS_Store
+*.swp
+*.swo
+*~
+tmp/
+temp/

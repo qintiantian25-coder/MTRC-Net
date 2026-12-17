@@ -9,7 +9,6 @@ import torch.nn.functional as F
 import cv2
 import numpy as np
 import re
-sys.path.insert(0, '/root/Qtt/FGAF-Net')
 from common.utils import Train_Report, TestReport, SaveManager
 from models.model import load_state_compat
 from training.train import Trainer

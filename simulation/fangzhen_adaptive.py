@@ -448,12 +448,31 @@ def run_consistent_simulation(src_dir, dst_dir, mask_dir):
     print("=" * 70)
 
 
+def _main():
+    import argparse
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser(
+        description="Generate the general blind-pixel simulation set "
+                    "(blur images and mask CSVs) from sharp sequences.")
+    ap.add_argument("--src-dir", default=None,
+                    help="Sharp frame directory (default: <data-root>/<split>_sharp/<seq>)")
+    ap.add_argument("--dst-dir", default=None,
+                    help="Blur output directory (default: <data-root>/<split>_blur/<seq>)")
+    ap.add_argument("--mask-dir", default=None,
+                    help="Mask output directory (default: <data-root>/<split>_mask/<seq>)")
+    ap.add_argument("--data-root", default=os.path.join(project_root, "data"),
+                    help="Project data root (default: ./data)")
+    ap.add_argument("--split", default="test", choices=("train", "val", "test"))
+    ap.add_argument("--seq", default="006")
+    a = ap.parse_args()
+    src_dir = a.src_dir or os.path.join(a.data_root, f"{a.split}_sharp", a.seq)
+    dst_dir = a.dst_dir or os.path.join(a.data_root, f"{a.split}_blur", a.seq)
+    mask_dir = a.mask_dir or os.path.join(a.data_root, f"{a.split}_mask", a.seq)
+    if not os.path.isdir(src_dir):
+        raise SystemExit(f"sharp source directory not found: {src_dir}")
+    run_consistent_simulation(src_dir=src_dir, dst_dir=dst_dir, mask_dir=mask_dir)
+    print("仿真任务完成。")
+
+
 if __name__ == "__main__":
-    DATA_BASE = r"/root/Qtt/FGAF-Net/data"
-    SEQ = "004"
-    run_consistent_simulation(
-        src_dir=os.path.join(DATA_BASE, "test_sharp", "006"),
-        dst_dir=os.path.join(DATA_BASE, "test_blur", "006"),
-        mask_dir=os.path.join(DATA_BASE, "test_mask", "006")
-    )
-    print("所有仿真任务完成。")
+    _main()

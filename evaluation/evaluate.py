@@ -11,12 +11,13 @@ import numpy as np
 
 # =====================================================================
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULTS = {
-    'output': r"/root/Qtt/FGAF-Net/results/stage3_results/data_block_v1/test",
-    'gt':     r"/root/Qtt/FGAF-Net/data_block_v1/test_sharp",
-    'input':  r"/root/Qtt/FGAF-Net/data_block_v1/test_blur",
-    'mask':   r"/root/Qtt/FGAF-Net/data_block_v1/test_mask",
-    'save':   r"/root/Qtt/FGAF-Net/results/stage3_results/data_block_v1/test_eval_recheck",
+    'output': os.path.join(_PROJECT_ROOT, 'results', 'stage3_results', 'data_block_v1', 'test'),
+    'gt':     os.path.join(_PROJECT_ROOT, 'data_block_v1', 'test_sharp'),
+    'input':  os.path.join(_PROJECT_ROOT, 'data_block_v1', 'test_blur'),
+    'mask':   os.path.join(_PROJECT_ROOT, 'data_block_v1', 'test_mask'),
+    'save':   os.path.join(_PROJECT_ROOT, 'results', 'stage3_results', 'data_block_v1', 'test_eval_recheck'),
 }
 
 OPERABLE_THRESHOLD = 10.0
