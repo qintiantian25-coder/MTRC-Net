@@ -11,6 +11,7 @@ The original forward is untouched and remains the default in the existing
 inference scripts.  This module is self-contained: it has no dependency on
 external repositories and resolves every project module from this repository.
 """
+import contextlib
 import hashlib
 import os
 import sys
@@ -297,29 +298,147 @@ def fast_forward_c3(model, x, fuse=True, keep_res_fp32=True,
     return out
 
 
-def infer_window(model, x, mode='original_fp32', cfg=None):
-    """Run one 5-frame window ``x`` [B,1,5,H,W] in the selected mode.
+def get_configured_precision_mode(config_path, section='inference',
+                                   default='original_fp32'):
+    """Read and validate ``precision_mode`` from a project cfg file."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(config_path, encoding='utf-8')
+    mode = default
+    if cp.has_section(section) and cp.has_option(section, 'precision_mode'):
+        mode = cp.get(section, 'precision_mode').strip().lower()
+    if mode not in MODES:
+        raise ValueError(
+            f'unknown precision_mode {mode!r} in [{section}] of {config_path}; '
+            f'expected one of {MODES}')
+    return mode
 
-    Returns a dict with at least Y_final, Y_Res, delta_T, blind_detect, B_pred,
-    M_b.  GT is never used.
+
+def resolve_precision_mode(mode, model=None, device=None):
+    """Resolve runtime compatibility; return (effective_mode, reason_or_None).
+
+    The optimized paths require a paper-fusion MTRCNet and CUDA.  On CPU or
+    unsupported models/environments the caller is told explicitly and the mode
+    falls back to original_fp32 instead of silently changing behaviour.
     """
     if mode not in MODES:
         raise ValueError(f'unknown inference mode {mode!r}; expected {MODES}')
     if mode == 'original_fp32':
-        detect_mode = getattr(cfg, 'detect_mode', 'detect') if cfg is not None else 'detect'
+        return mode, None
+    if model is not None:
+        fusion = getattr(model, 'mtrc_fusion_mode', None)
+        if fusion not in ('paper', 'paper_fill', 'paper_block'):
+            return 'original_fp32', (
+                f'precision_mode={mode} requires a paper-fusion MTRCNet '
+                f'(got mtrc_fusion_mode={fusion!r}); falling back to original_fp32')
+        rn = getattr(model, 'restoration_network', None)
+        if rn is None or not hasattr(rn, 'fdf_trc'):
+            return 'original_fp32', (
+                f'precision_mode={mode} requires MTRCNet TRCM modules; '
+                'falling back to original_fp32')
+        if device is None:
+            try:
+                device = next(model.parameters()).device
+            except StopIteration:
+                device = None
+    if device is not None:
+        dt = torch.device(device).type
+        if dt != 'cuda':
+            return 'original_fp32', (
+                f'precision_mode={mode} requires CUDA (device={dt}); '
+                'falling back to original_fp32')
+    if not torch.cuda.is_available():
+        return 'original_fp32', (
+            f'precision_mode={mode} requires CUDA '
+            '(torch.cuda.is_available()=False); falling back to original_fp32')
+    return mode, None
+
+
+@contextlib.contextmanager
+def _exp06_c3_precision_context():
+    """Match the verified EXP-06C TF32/cuDNN/determinism settings temporarily."""
+    prev = dict(
+        cudnn_tf32=bool(torch.backends.cudnn.allow_tf32),
+        matmul_tf32=bool(torch.backends.cuda.matmul.allow_tf32),
+        precision=torch.get_float32_matmul_precision(),
+        benchmark=bool(torch.backends.cudnn.benchmark),
+        deterministic=bool(torch.backends.cudnn.deterministic),
+        det_alg=bool(torch.are_deterministic_algorithms_enabled()),
+        det_warn=(bool(torch.is_deterministic_algorithms_warn_only_enabled())
+                  if hasattr(torch, 'is_deterministic_algorithms_warn_only_enabled')
+                  else False),
+    )
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.set_float32_matmul_precision('highest')
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    if hasattr(torch, 'is_deterministic_algorithms_warn_only_enabled'):
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    else:
+        torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = prev['cudnn_tf32']
+        torch.backends.cuda.matmul.allow_tf32 = prev['matmul_tf32']
+        torch.set_float32_matmul_precision(prev['precision'])
+        torch.backends.cudnn.benchmark = prev['benchmark']
+        torch.backends.cudnn.deterministic = prev['deterministic']
+        if hasattr(torch, 'is_deterministic_algorithms_warn_only_enabled'):
+            torch.use_deterministic_algorithms(prev['det_alg'],
+                                               warn_only=prev['det_warn'])
+        else:
+            torch.use_deterministic_algorithms(prev['det_alg'])
+
+
+def infer_window(model, x, mode='original_fp32', cfg=None):
+    """Run one 5-frame window ``x`` [B,1,5,H,W] in the selected mode.
+
+    Returns a dict with at least Y_final and blind_detect; paper-fusion outputs
+    also include Y_Res, delta_T, B_pred, M_b when available.  ``original_fp32``
+    keeps the legacy ``MTRCNet.forward`` semantics: in paper fusion modes
+    ``result['output']`` and ``Y_final`` are the same tensor.  GT is never used.
+    """
+    if mode not in MODES:
+        raise ValueError(f'unknown inference mode {mode!r}; expected {MODES}')
+    device = x.device if torch.is_tensor(x) else None
+    effective_mode, reason = resolve_precision_mode(mode, model=model,
+                                                     device=device)
+    if reason:
+        print(f'[mtrc_inference] warning: {reason}', file=sys.stderr)
+    if effective_mode == 'original_fp32':
+        detect_mode = (getattr(cfg, 'detect_mode', 'detect')
+                       if cfg is not None else 'detect')
+        device_type = x.device.type if torch.is_tensor(x) else 'cpu'
         with torch.inference_mode():
-            with torch.amp.autocast('cuda', enabled=False):
-                model(x, detect_mode=detect_mode)
-                o = model.mtrc_outputs()
-            cache = model._bv1_cache
-        return dict(Y_final=o['Y_final'], Y_Res=o['Y_Res'],
-                    delta_T=o['delta_T'], blind_detect=cache['blind_detect'],
-                    B_pred=o['B_pred'], M_b=o['M_b'], res=cache['res'])
-    if mode == 'fast_fp32':
+            with torch.amp.autocast(device_type=device_type, enabled=False):
+                rd = model(x, detect_mode=detect_mode)
+                o = (model.mtrc_outputs()
+                     if hasattr(model, 'mtrc_outputs') else None)
+            cache = getattr(model, '_bv1_cache', {}) or {}
+        if isinstance(rd, dict):
+            y_final = rd.get('Y_final', rd.get('output'))
+            blind_detect = rd.get('blind_detect')
+        else:
+            y_final = rd
+            blind_detect = None
+        out = dict(Y_final=y_final, blind_detect=blind_detect)
+        if o is not None:
+            for k in ('Y_Res', 'delta_T', 'B_pred', 'M_b'):
+                if k in o:
+                    out[k] = o[k]
+        if out.get('blind_detect') is None and cache:
+            out['blind_detect'] = cache.get('blind_detect')
+        if 'res' in cache:
+            out['res'] = cache['res']
+        return out
+    if effective_mode == 'fast_fp32':
         with torch.inference_mode():
             return fast_forward(model, x, fuse=True)
     with torch.inference_mode():
-        with torch.autocast('cuda', dtype=torch.float16):
-            return fast_forward_c3(model, x, fuse=True,
-                                   keep_res_fp32=True,
-                                   keep_iman_fp32=False)
+        with _exp06_c3_precision_context():
+            with torch.autocast('cuda', dtype=torch.float16):
+                return fast_forward_c3(model, x, fuse=True,
+                                       keep_res_fp32=True,
+                                       keep_iman_fp32=False)

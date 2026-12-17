@@ -16,7 +16,8 @@ from common.determinism import SEED_DEFAULT, set_global_determinism       # noqa
 from common.data_blindpixel import BlindPixelDataset                      # noqa: E402
 from models.mtrc_net import build_from_cfg_blockv1   # noqa: E402
 from training.train_blockv1 import Trainer_BlockV1                        # noqa: E402
-from inference.mtrc_inference import MODES, infer_window                   # noqa: E402
+from inference.mtrc_inference import (MODES, infer_window,                # noqa: E402
+                                      resolve_precision_mode)
 
 EXPECT_SHA = 'cddb34ebb4eb0788f18f015538fc7e5db2669b10e78ab8347be3fb3ac891b522'
 
@@ -57,7 +58,11 @@ def main():
     set_global_determinism(SEED_DEFAULT)
     config, model = build_from_cfg_blockv1(os.path.abspath(a.config_path), verbose=False)
     config.save_dir = out
-    model = model.cuda()
+    if not torch.cuda.is_available():
+        print('[!] CUDA not available; using CPU. Optimized precision modes '
+              'fall back to original_fp32.', file=sys.stderr)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = model.to(device)
     tr = Trainer_BlockV1(config=config, model=model)
     tr.load_best_stage1_model()
     tr.load_checkpoint(config.resume_from, mode='finetune')
@@ -66,7 +71,13 @@ def main():
             'paper', 'paper_fill', 'paper_block'):
         raise RuntimeError('require_paper: config is not using a paper fusion mode')
     model.eval()
-    print(f'[*] ckpt {got[:16]}…  →  {out}  （precision_mode={a.precision_mode}; 只出图，不产指标）')
+    effective_mode, fallback_reason = resolve_precision_mode(
+        a.precision_mode, model=model, device=device)
+    if fallback_reason:
+        print(f'[mtrc_inference] warning: {fallback_reason}', file=sys.stderr)
+    print(f'[*] ckpt {got[:16]}…  →  {out}  '
+          f'（precision_mode requested={a.precision_mode} effective={effective_mode}; '
+          f'只出图，不产指标）')
 
     ds = BlindPixelDataset(os.path.abspath(a.data_root), mode='test',
                            num_seq=config.num_seq, patch_size=config.patch_size)
@@ -78,9 +89,10 @@ def main():
         for idx, (x, rel) in enumerate(dl):
             if a.limit and idx >= a.limit:
                 break
-            x = x.cuda()
-            if a.precision_mode == 'original_fp32':
-                with torch.amp.autocast('cuda', dtype=tr.amp_dtype, enabled=False):
+            x = x.to(device)
+            if effective_mode == 'original_fp32':
+                with torch.amp.autocast(device_type=device.type,
+                                        dtype=tr.amp_dtype, enabled=False):
                     rd = model(x, detect_mode=config.detect_mode)
                     o = model.blockv1_outputs()
                 if a.what == 'Y_Block':
@@ -92,7 +104,7 @@ def main():
             else:
                 if a.what == 'legacy':
                     raise RuntimeError('legacy output is only available in original_fp32')
-                res = infer_window(model, x, a.precision_mode, cfg=config)
+                res = infer_window(model, x, effective_mode, cfg=config)
                 yb = (res['Y_Res'] if a.what == 'Y_Res' else res['Y_final'])[0, 0]
             yb = yb.float().clamp(0.0, 1.0)
             u8 = np.clip(np.round(yb.cpu().numpy() * 255.0), 0, 255).astype(np.uint8)

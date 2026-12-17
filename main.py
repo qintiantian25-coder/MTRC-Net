@@ -62,6 +62,16 @@ def _as_bool(value):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _precision_mode(cp, section, default='original_fp32'):
+    value = _get(cp, section, 'precision_mode', default).strip().lower()
+    from inference.mtrc_inference import MODES
+    if value not in MODES:
+        raise SystemExit(
+            f'[main] invalid precision_mode={value!r} in [{section}] '
+            f'(expected one of {MODES})')
+    return value
+
+
 def _sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -89,6 +99,7 @@ def run_evaluate(cfg_path, dry_run=False):
     save_dir = _get(cp, 'evaluation', 'save_dir', './results/stage3_eval/metrics')
     threshold = _get(cp, 'evaluation', 'threshold', '10.0')
     blind_thresholds = _get(cp, 'evaluation', 'blind_thresholds', '5 10 20').split()
+    precision_mode = _precision_mode(cp, 'evaluation', 'original_fp32')
 
     missing = [p for p in (checkpoint, data_root) if not os.path.exists(p)]
     if missing:
@@ -102,6 +113,7 @@ def run_evaluate(cfg_path, dry_run=False):
         '--data_root', data_root,
         '--out', output_dir,
         '--require_paper', '--what', 'Y_Block',
+        '--precision_mode', precision_mode,
     ]
     eval_cmd = [
         sys.executable, os.path.join(ROOT, 'evaluation', 'evaluate.py'),
@@ -118,6 +130,7 @@ def run_evaluate(cfg_path, dry_run=False):
     print(f'[main] data_root  = {data_root}')
     print(f'[main] output_dir = {output_dir}')
     print(f'[main] save_dir   = {save_dir}')
+    print(f'[main] precision_mode = {precision_mode}')
     if dry_run:
         print('[main] infer :', ' '.join(infer_cmd))
         print('[main] eval  :', ' '.join(eval_cmd))
@@ -142,6 +155,7 @@ def run_infer(cfg_path, dry_run=False):
     tile = _get(cp, 'inference', 'tile', '256')
     overlap = _get(cp, 'inference', 'overlap', '32')
     full_frame = _as_bool(_get(cp, 'inference', 'full_frame', 'False'))
+    precision_mode = _precision_mode(cp, 'inference', 'original_fp32')
 
     if not os.path.exists(checkpoint):
         raise SystemExit(f'[main] missing checkpoint: {checkpoint}')
@@ -156,7 +170,8 @@ def run_infer(cfg_path, dry_run=False):
         cmd = [
             sys.executable, os.path.join(ROOT, 'inference', 'infer_single.py'),
             input_image, cfg_path, checkpoint,
-            '--model', model, '--tile', tile, '--overlap', overlap, out_path,
+            '--model', model, '--tile', tile, '--overlap', overlap,
+            '--precision_mode', precision_mode, out_path,
         ]
     else:
         if not os.path.isdir(input_dir):
@@ -165,6 +180,7 @@ def run_infer(cfg_path, dry_run=False):
             sys.executable, os.path.join(ROOT, 'inference', 'infer_ceshi.py'),
             cfg_path, checkpoint,
             '--model', model, '--input-dir', input_dir, '--output-dir', output_dir,
+            '--precision_mode', precision_mode,
         ]
         if full_frame:
             cmd.append('--full-frame')
@@ -175,6 +191,7 @@ def run_infer(cfg_path, dry_run=False):
     print(f'[main] checkpoint = {checkpoint}')
     print(f'[main] input      = {input_image or input_dir}')
     print(f'[main] output     = {output_dir}')
+    print(f'[main] precision_mode = {precision_mode}')
     if dry_run:
         print('[main] infer :', ' '.join(cmd))
         return 0

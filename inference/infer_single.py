@@ -12,6 +12,9 @@ from common.utils import tile_grid, tile_blend_mask
 from models.model import MGAFNet, load_state_compat
 from models.stage3_trcm import read_semantic_section
 from models.mtrc_net import build_mtrc_net
+from inference.mtrc_inference import (
+    MODES, get_configured_precision_mode, infer_window, resolve_precision_mode,
+)
 
 
 def load_image(fpath):
@@ -21,7 +24,8 @@ def load_image(fpath):
     return np.array(img, dtype=np.float32) / 255.0
 
 
-def tile_infer_batched(model, frame, num_seq, detect_mode, tile_size=512, overlap=64, batch_size=8):
+def tile_infer_batched(model, frame, num_seq, detect_mode, tile_size=512, overlap=64, batch_size=8,
+                       precision_mode='original_fp32', cfg=None):
 
     h, w = frame.shape
 
@@ -53,10 +57,13 @@ def tile_infer_batched(model, frame, num_seq, detect_mode, tile_size=512, overla
         x = np.stack([np.stack([p]*num_seq, axis=0) for p in patches], axis=0)
         x = torch.from_numpy(x).unsqueeze(1).to(device)
 
+        if cfg is None:
+            from types import SimpleNamespace
+            cfg = SimpleNamespace(detect_mode=detect_mode)
         with torch.no_grad():
-            result = model(x, detect_mode=detect_mode)
-            outs = result['output'].cpu().squeeze(1).numpy()          # [B, Ht, Wt]
-            dets = result['blind_detect'].cpu().squeeze(1).numpy()    # [B, Ht, Wt]
+            result = infer_window(model, x, precision_mode, cfg=cfg)
+            outs = result['Y_final'].detach().float().cpu().squeeze(1).numpy()  # [B, Ht, Wt]
+            dets = result['blind_detect'].detach().float().cpu().squeeze(1).numpy()  # [B, Ht, Wt]
 
         for k, (ys, xs) in enumerate(batch_coords):
             mask_2d = tile_blend_mask(tile_h, tile_w, overlap, ys, xs, h, w)
@@ -79,6 +86,7 @@ def main():
     overlap = 64
     batch_size = 8
     model_kind = 'auto'
+    precision_mode_arg = None
 
     positional = []
     i = 1
@@ -92,14 +100,21 @@ def main():
             overlap = int(sys.argv[i+1]); i += 2
         elif a == '--model':
             model_kind = sys.argv[i+1]; i += 2
+        elif a == '--precision_mode':
+            precision_mode_arg = sys.argv[i+1]; i += 2
+        elif a.startswith('--precision_mode='):
+            precision_mode_arg = a.split('=', 1)[1]; i += 1
         else:
             positional.append(a); i += 1
 
     if model_kind not in ('auto', 'legacy', 'mtrc'):
         print('--model must be auto / legacy / mtrc'); sys.exit(1)
+    if precision_mode_arg is not None and precision_mode_arg not in MODES:
+        print(f'--precision_mode must be one of {MODES}'); sys.exit(1)
     if len(positional) < 3:
         print("用法: python infer_single.py <输入图> <config.cfg> <checkpoint.pt> "
-              "[--tile 512] [--batch 8] [--model auto|legacy|mtrc] [输出图]")
+              "[--tile 512] [--batch 8] [--model auto|legacy|mtrc] "
+              "[--precision_mode original_fp32|fast_fp32|fast_mixed] [输出图]")
         sys.exit(1)
 
     img_path = positional[0]
@@ -123,13 +138,29 @@ def main():
         config = Config(config_path)
         model = MGAFNet(config=config)
 
+    try:
+        precision_mode = (precision_mode_arg if precision_mode_arg is not None
+                          else get_configured_precision_mode(
+                              config_path, 'inference', 'original_fp32'))
+    except ValueError as exc:
+        print(f'[x] {exc}'); sys.exit(1)
     print(f"[*] Loading: {checkpoint_path}  (model={model_kind})")
     ckpt = torch.load(checkpoint_path, map_location='cpu')
     load_state_compat(model.degradation_learning_network, ckpt['model_D_state_dict'])
     if config.stage == 2:
         load_state_compat(model.restoration_network, ckpt['model_R_state_dict'])
     print(f"[*] Loaded model (epoch {ckpt.get('epoch', '?')})")
-    model.cuda().eval()
+    if not torch.cuda.is_available():
+        print('[!] CUDA not available; using CPU. Optimized precision modes '
+              'fall back to original_fp32.', file=sys.stderr)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model.to(device).eval()
+    effective_mode, fallback_reason = resolve_precision_mode(
+        precision_mode, model=model, device=device)
+    if fallback_reason:
+        print(f'[mtrc_inference] warning: {fallback_reason}', file=sys.stderr)
+    print(f'[mtrc_inference] precision_mode: requested={precision_mode} '
+          f'effective={effective_mode}')
 
     detect_mode = getattr(config, 'detect_mode', 'detect')
 
@@ -142,7 +173,8 @@ def main():
     print(f"[*] Running inference...")
     output, detect = tile_infer_batched(model, arr, config.num_seq, detect_mode,
                                         tile_size=tile_size, overlap=overlap,
-                                        batch_size=batch_size)
+                                        batch_size=batch_size,
+                                        precision_mode=effective_mode, cfg=config)
 
 
     out_img = (np.clip(output, 0, 1) * 255).astype(np.uint8)

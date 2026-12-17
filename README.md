@@ -295,6 +295,7 @@ All inference settings are configured in `[inference]` in `stage3.cfg`:
 | Key | Meaning |
 |---|---|
 | `checkpoint` | Checkpoint used for inference |
+| `precision_mode` | `original_fp32`, `fast_fp32`, or `fast_mixed`; shipped default for inference is `fast_mixed` |
 | `input_image` | Single image path; leave empty for a sequence |
 | `input_dir` | Sequence root, one subdirectory per sequence |
 | `output_dir` | Output root |
@@ -308,6 +309,15 @@ Set `input_image` for a single image, or leave it empty and set `input_dir` for
 a sequence. Single-image inference writes the restored image and a
 `_restored_detect.png` mask; sequence inference writes restored frames,
 detection maps, and side-by-side comparisons.
+
+The shipped `stage3.cfg` sets `[inference] precision_mode = fast_mixed` (the
+verified selective-FP16 C3 path). `fast_fp32` is the verified B1 fast path and
+`original_fp32` uses the original full-precision forward. `inference/infer_single.py`
+and `inference/infer_ceshi.py` also accept
+`--precision_mode {original_fp32,fast_fp32,fast_mixed}` to override the
+configuration value. The optimized modes require a CUDA device and
+`paper_fill`-style MTRCNet; on CPU or unsupported models/environments they
+print an explicit warning and fall back to `original_fp32`.
 
 
 For batch test-set inference, `evaluation/infer_blockv1_test_images.py` also
@@ -329,6 +339,7 @@ All paths are configured in `[evaluation]` in `stage3.cfg`:
 | Key | Meaning |
 |---|---|
 | `checkpoint` | Checkpoint used for inference |
+| `precision_mode` | Evaluation-compatible inference mode; shipped default is `original_fp32` to keep the formal evaluation protocol unchanged |
 | `data_root` | Dataset root, default `./data_block_v1` |
 | `output_dir` | Restored images |
 | `gt_dir` | Ground-truth sharp images |
