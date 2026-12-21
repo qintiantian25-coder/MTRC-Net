@@ -55,6 +55,36 @@ def unfold_taps(v, ks):
                      b=b, t=t, c=c, k1=ks, k2=ks, h=h, w=w)
 
 
+def point_sample_taps(v, ks):
+    """Gather replicated-border spatial taps from explicit pixel coordinates."""
+    b, c, t, h, w = v.shape
+    flat = rearrange(v, 'b c t h w -> (b t) c h w')
+    yy, xx = torch.meshgrid(
+        torch.arange(h, device=v.device, dtype=v.dtype),
+        torch.arange(w, device=v.device, dtype=v.dtype),
+        indexing='ij',
+    )
+    radius = ks // 2
+    sampled_taps = []
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            sample_x, sample_y = xx + dx, yy + dy
+            norm_x = sample_x.mul(2.0 / max(w - 1, 1)).sub(1.0) if w > 1 else torch.zeros_like(sample_x)
+            norm_y = sample_y.mul(2.0 / max(h - 1, 1)).sub(1.0) if h > 1 else torch.zeros_like(sample_y)
+            grid = torch.stack((norm_x, norm_y), dim=-1).expand(b * t, h, w, 2)
+            sampled_taps.append(
+                F.grid_sample(flat, grid, mode='nearest', padding_mode='border', align_corners=True)
+                    .reshape(b, t, c, h, w)
+            )
+    taps = torch.stack(sampled_taps, dim=-1)
+    return rearrange(taps, 'b t c h w k -> b c h w (t k)')
+
+
+def compose_trcm_features(neighbors, residual, geometry, explicit_differences=True):
+    features = neighbors - residual if explicit_differences else neighbors
+    return torch.cat([features * geometry, geometry], dim=1)
+
+
 def neighbor_slots(T, ks):
 
     kk = ks * ks
@@ -93,7 +123,8 @@ TrcHead = TRCMResidualHead
 class TRCM(nn.Module):
 
 
-    def __init__(self, inner, owner, head, num_seq, ks):
+    def __init__(self, inner, owner, head, num_seq, ks,
+                 sampling_mode='dense', explicit_differences=True):
         super().__init__()
         self.inner = inner
 
@@ -102,6 +133,10 @@ class TRCM(nn.Module):
         object.__setattr__(self, 'head', head)
         self.num_seq = int(num_seq)
         self.ks = int(ks)
+        self.sampling_mode = str(sampling_mode)
+        self.explicit_differences = bool(explicit_differences)
+        if self.sampling_mode not in ('dense', 'point_sampling'):
+            raise ValueError(f'Unsupported TRCM sampling mode: {self.sampling_mode!r}')
         self._fx = None
         self.last = {}
         self.nei, self.c0, self.c1 = neighbor_slots(self.num_seq, self.ks)
@@ -126,7 +161,8 @@ class TRCM(nn.Module):
                      'warped_corr': warped_corr}
 
 
-        v45 = unfold_taps(warped_corr, self.ks)                       # [b,1,H,W,45]
+        tap_sampler = point_sample_taps if self.sampling_mode == 'point_sampling' else unfold_taps
+        v45 = tap_sampler(warped_corr, self.ks)                       # [b,1,H,W,45]
         idx = self._nei_t.to(v45.device)
         v36 = rearrange(v45.index_select(-1, idx), 'b c h w n -> b (c n) h w')   # [b,36,H,W]
 
@@ -135,15 +171,14 @@ class TRCM(nn.Module):
         uv = fx[:, :2]
         inb = backwarp_valid_mask(rearrange(uv, 'b c t h w -> (b t) c h w'))
         inb = rearrange(inb, '(b t) c h w -> b c t h w', t=T)         # [b,1,T,H,W]
-        g45 = unfold_taps(inb, self.ks)
+        g45 = tap_sampler(inb, self.ks)
         vgeo = rearrange(g45.index_select(-1, idx), 'b c h w n -> b (c n) h w').detach()
 
         # ── ③ temporal discrepancy ────────────────────────────────────────────────
         res = self.owner._res_baseline
         if res is None:
             raise RuntimeError('TRCM 未拿到 Y_Res 基线 —— res_conv2 的 hook 失效')
-        d = (v36 - res) * vgeo                                        # [b,36,H,W]
-        x_trc = torch.cat([d, vgeo], dim=1)                           # [b,72,H,W]
+        x_trc = compose_trcm_features(v36, res, vgeo, self.explicit_differences)
 
         dT = self.head(x_trc)                                         # [b,1,H,W]，tanh
         self.owner._trc_delta = dT
@@ -173,7 +208,15 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
         self._fx_hook_trc = self.f_conv3.register_forward_hook(
             lambda m, i, o: self.fdf_trc.set_fx(o))
 
-        self.fdf_trc = TRCM(self.fdf_v2.inner, self, self.trc_head, T, ks)
+        self.fdf_trc = TRCM(
+            self.fdf_v2.inner,
+            self,
+            self.trc_head,
+            T,
+            ks,
+            sampling_mode=getattr(config, 'trcm_sampling_mode', 'dense'),
+            explicit_differences=getattr(config, 'trcm_explicit_differences', True),
+        )
         self.fdf = self.fdf_trc
         self.trcm_enabled = True
         self.mgtrc = True

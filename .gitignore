@@ -90,6 +90,11 @@ weights/
 *.engine
 
 # Python / editor / system caches and temporary files
+.venv/
+ipt_experiments/runs/
+ipt_experiments/results/
+ipt_experiments/logs/
+.pytest_cache/
 .pytest_cache/
 .mypy_cache/
 .ipynb_checkpoints/

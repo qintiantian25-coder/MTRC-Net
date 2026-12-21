@@ -1,0 +1,12 @@
+[submodule "third_party/bpcnet"]
+	path = third_party/bpcnet
+	url = https://github.com/Richard-153/Wave.git
+[submodule "third_party/wbtsn"]
+	path = third_party/wbtsn
+	url = https://github.com/Richard-153/WBTSN.git
+[submodule "third_party/basicsr"]
+	path = third_party/basicsr
+	url = https://github.com/XPixelGroup/BasicSR.git
+[submodule "third_party/basicvsrpp"]
+	path = third_party/basicvsrpp
+	url = https://github.com/ckkelvinchan/BasicVSR_PlusPlus.git

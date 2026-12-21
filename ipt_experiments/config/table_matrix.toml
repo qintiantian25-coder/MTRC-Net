@@ -1,0 +1,17 @@
+# Transparent placeholder matrix. Each requested slot is emitted in CSV/Markdown
+# as UNCONFIGURED until its experiment, dataset, severity and metric are supplied.
+# No metric values are generated or inferred by this file.
+
+[tables]
+table_i = 32
+table_ii = 16
+table_iv = 20
+table_v = 12
+table_viii = 24
+
+[table_ix]
+groups = ["low_motion", "medium_motion", "high_motion"]
+motion_source = "SERVER_ONLY: per-sequence motion group manifest or computed flow"
+gain_formula = "PSNR/SSIM: restored - baseline; MAE: baseline - restored (positive means improvement)"
+default_metric = "blind_mae"
+motion_manifest = "tables/motion_groups.csv"

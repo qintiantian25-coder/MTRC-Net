@@ -151,6 +151,14 @@ class Config:
         self.resume_iman_lr_match_r = parser.getboolean(
             "training", "resume_iman_lr_match_r", fallback=False)
         self.ablation_mode = parser.get("training", "ablation_mode", fallback="full")
+        self.trcm_sampling_mode = parser.get(
+            "training", "trcm_sampling_mode", fallback="dense"
+        ).strip().lower()
+        if self.trcm_sampling_mode not in ("dense", "point_sampling"):
+            raise ValueError(f"Invalid trcm_sampling_mode={self.trcm_sampling_mode!r}")
+        self.trcm_explicit_differences = parser.getboolean(
+            "training", "trcm_explicit_differences", fallback=True
+        )
         self.checkpoint_psnr_tolerance = float(parser.get("training", "checkpoint_psnr_tolerance", fallback="1e-4"))
         self.checkpoint_blind_l1_tolerance = float(parser.get("training", "checkpoint_blind_l1_tolerance", fallback="1e-6"))
 

@@ -1,0 +1,109 @@
+schema_version = 1
+frame_count = 5
+dataset_key = "dataset_root"
+train_mode = "train"
+validation_mode = "val"
+test_mode = "test"
+
+[runtime]
+seed = 20261221
+workers = 4
+checkpoint_every_epochs = 1
+status_every_steps = 20
+validation_every_epochs = 1
+device = "auto"
+amp = true
+resume = true
+fail_fast = false
+max_parallel_jobs = 0
+poll_seconds = 60
+memory_reserve_mib = 2048
+
+[experiments.exp01_bpcnet]
+name = "Exp01 BPCNet"
+model = "bpcnet"
+enabled = true
+epochs = 200
+batch_size = 2
+patch_size = 256
+learning_rate = 0.00003
+gpu = "auto"
+depends_on = []
+
+[experiments.exp02_wbtsn]
+name = "Exp02 WBTSN Stage I + Stage II"
+model = "wbtsn"
+enabled = true
+epochs_stage1 = 200
+epochs_stage2 = 200
+batch_size_stage1 = 2
+batch_size_stage2 = 2
+patch_size = 256
+learning_rate_stage1 = 0.00003
+learning_rate_stage2_generator = 0.0002
+learning_rate_stage2_discriminator = 0.0002
+generator_base_channels = 48
+generator_residual_blocks = 2
+lambda_l1_residual = 2.0
+lambda_l1_final = 8.0
+lambda_adversarial = 0.0035
+discriminator_updates = 1
+gpu = "auto"
+depends_on = []
+
+[experiments.exp03_edvr]
+name = "Exp03 EDVR"
+model = "edvr"
+enabled = true
+epochs = 200
+batch_size = 1
+patch_size = 128
+learning_rate = 0.0001
+num_features = 32
+num_extract_blocks = 5
+num_reconstruct_blocks = 10
+gpu = "auto"
+depends_on = []
+
+[experiments.exp04_basicvsrpp]
+name = "Exp04 BasicVSR++"
+model = "basicvsrpp"
+enabled = true
+epochs = 200
+batch_size = 1
+patch_size = 128
+learning_rate = 0.0001
+num_features = 32
+num_blocks = 7
+gpu = "auto"
+depends_on = []
+
+[experiments.exp05_trcm_point_sampling]
+name = "Exp05 TRCM Point Sampling"
+model = "trcm"
+variant = "point_sampling"
+enabled = true
+epochs = 10
+batch_size = 4
+patch_size = 224
+learning_rate = 0.00005
+gpu = "auto"
+depends_on = []
+formal_config = "stage3.cfg"
+initial_checkpoint_key = "trcm_init_checkpoint"
+stage1_checkpoint_key = "stage1_checkpoint"
+
+[experiments.exp06_trcm_without_explicit_differences]
+name = "Exp06 TRCM Without Explicit Differences"
+model = "trcm"
+variant = "without_explicit_differences"
+enabled = true
+epochs = 10
+batch_size = 4
+patch_size = 224
+learning_rate = 0.00005
+gpu = "auto"
+depends_on = []
+formal_config = "stage3.cfg"
+initial_checkpoint_key = "trcm_init_checkpoint"
+stage1_checkpoint_key = "stage1_checkpoint"

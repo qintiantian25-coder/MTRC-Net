@@ -1,0 +1,34 @@
+# Absolute deployment roots are profiles, not source-code constants.
+# Environment variables listed here override profile values.
+active_profile = "local"
+
+[profiles.local]
+project_root = "/home/tianyu/Pythonproject/MTRC-IPT-Experiments"
+formal_root = "/home/tianyu/Pythonproject/MTRC-Net"
+archive_root = ""
+results_root = "/home/tianyu/Pythonproject/MTRC-IPT-Experiments/ipt_experiments/results"
+dataset_root = "/home/tianyu/Pythonproject/MTRC-Net/data_block_v1"
+stage1_checkpoint = "/home/tianyu/Pythonproject/MTRC-Net/results/stage1_model.pt"
+trcm_init_checkpoint = "/home/tianyu/Pythonproject/MTRC-Net/results/stage3_init.pt"
+stage2_checkpoint = "/home/tianyu/Pythonproject/MTRC-Net/results/stage2_model.pt"
+
+[profiles.server]
+project_root = "/root/Qtt/MTRC-IPT-Experiments"
+formal_root = "/root/Qtt/MTRC-Net"
+archive_root = "/root/Qtt/MTRC-Net_Research_Archive_20261217"
+results_root = "/root/Qtt/MTRC-IPT-Results"
+dataset_root = "/root/Qtt/MTRC-Net/data_block_v1"
+stage1_checkpoint = "/root/Qtt/MTRC-Net/results/stage1_model.pt"
+trcm_init_checkpoint = "/root/Qtt/MTRC-Net/results/stage3_init.pt"
+stage2_checkpoint = "/root/Qtt/MTRC-Net/results/stage2_model.pt"
+
+[environment]
+MTRC_IPT_PROFILE = "profile"
+MTRC_IPT_PROJECT_ROOT = "project_root"
+MTRC_IPT_FORMAL_ROOT = "formal_root"
+MTRC_IPT_ARCHIVE_ROOT = "archive_root"
+MTRC_IPT_RESULTS_ROOT = "results_root"
+MTRC_IPT_DATASET_ROOT = "dataset_root"
+MTRC_IPT_STAGE1_CHECKPOINT = "stage1_checkpoint"
+MTRC_IPT_TRCM_INIT_CHECKPOINT = "trcm_init_checkpoint"
+MTRC_IPT_STAGE2_CHECKPOINT = "stage2_checkpoint"

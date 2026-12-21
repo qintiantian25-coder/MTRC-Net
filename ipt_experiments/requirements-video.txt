@@ -1,0 +1,4 @@
+openmim>=0.3.9
+lmdb>=1.4
+addict>=2.4
+yapf>=0.40

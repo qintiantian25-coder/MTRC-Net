@@ -1,0 +1,10 @@
+torch>=2.0
+torchvision>=0.15
+numpy>=1.24
+opencv-python>=4.8
+einops>=0.7
+Pillow>=10
+matplotlib>=3.7
+tqdm>=4.65
+kornia>=0.7
+pytorch-wavelets>=1.3
