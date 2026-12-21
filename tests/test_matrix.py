@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from ipt_experiments.scheduler import _choose_free_gpu
@@ -15,19 +17,27 @@ def test_matrix_and_overrides(tmp_path, monkeypatch):
         monkeypatch.setenv("MTRC_IPT_" + name, str(tmp_path / name))
     monkeypatch.delenv("MTRC_IPT_SEVERITY_ROOT", raising=False)
     paths = load_paths()
+    evaluator = tmp_path / "evaluator.py"
+    evaluator.touch()
     matrix = list(jobs(paths))
-    assert len(matrix) == 10
-    assert len({bound.run(exp) for key, exp, bound in matrix}) == 10
+    assert len(matrix) == 6
+    assert len({bound.run(exp) for key, exp, bound in matrix}) == 6
     assert paths.stage1_checkpoint == tmp_path / "CHECKPOINT_ROOT/stage1_model.pt"
     assert paths.severity_root == tmp_path / "BLOCK_V1_ROOT/test_severity"
     for key, exp, bound in matrix:
         if bound.training_dataset == "general":
             assert bound.dataset_root == paths.general_root
-            assert targets(bound, exp) == ["general", "real_ir"]
+            expected = ["general", "Q06", "Q12", "Q18", "Q30"]
+            assert targets(bound, exp) == expected
+
+            assert targets(replace(bound, real_evaluator=evaluator), exp) == [
+                *expected,
+                "real_ir",
+            ]
         elif exp["model"] == "trcm":
             assert targets(bound, exp) == ["Q30"]
         else:
-            assert targets(bound, exp) == ["Q06", "Q12", "Q18", "Q30"]
+            pytest.fail("External Block-v1 training was scheduled")
     with pytest.raises(ValueError):
         paths.bind("general", "../outside")
 
@@ -98,7 +108,9 @@ def test_general_initialization_checks_source_budget_and_verification_flag(tmp_p
     monkeypatch.setenv("MTRC_IPT_INIT_GENERAL_RUN", "reference")
     paths = load_paths().bind("block_v1", "trial")
     key = "exp03_edvr"
-    target = runner.prepare(key, paths)
+    with pytest.raises(ValueError, match="finetune"):
+        runner.prepare(key, paths)
+    target = runner.prepare(key, paths, dict(from_general_run="reference", epochs=5))
     general = paths.bind("general", "reference")
     source = runner.prepare(key, general)
     target["epochs"] = 5

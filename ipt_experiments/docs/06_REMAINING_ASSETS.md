@@ -7,6 +7,7 @@ effdc56287876cf276eb34063a1d6c6503283e4bad54af250a2acf50579f2a85  MTRC-Block-v1.
 185a2cf51440d3bc956a58911db07fa5c755bb922879af4090a491ca9c377fa6  MTRC-General-v1.tar.gz
 ce64490e535d3409b1fe14a8e77dce98c5df861ff7a2ca410ee43964ebfbbec4  stage1_model.pt
 1aa7bae23c7577ee7699dad84f4b7b1f7b1054145b317781fdf7354fff870b28  stage3_init.pt
+c6c1bd09b52d05ba17f3e701f549d6faf5e314aabce8ae462c1c171a8d6c4914  spynet_20210409-c6c1bd09.pth
 ```
 
 |用途|所需资产与待确认事项|缺失影响|
@@ -14,11 +15,11 @@ ce64490e535d3409b1fe14a8e77dce98c5df861ff7a2ca410ee43964ebfbbec4  stage1_model.p
 |General|/root/Qtt/MTRC-Net/data 下三个 split、七类退化及真实坐标 CSV。核对是否含闪烁标注、正式序列命名|I 与采用 General 权重的 VIII|
 |Block-v1|/root/Qtt/MTRC-Net/data_block_v1，完整 train/val、共享 test_sharp、test_severity 四档各自的 test_blur/test_mask，检查每档 461 个中心|II、IV、V、IX|
 |Stage-3|/root/Qtt/MTRC-Net/results/stage1_model.pt、stage3_init.pt。只加载来源经过确认的本地 PyTorch 权重|Exp05、06|
-|视频|服务器显卡、驱动、可用显存、DCN 前后向。若选用预训练 SPyNet，需文件和版本。若要求原生 MMCV，需经过验证的旧环境|Exp03、04|
+|视频|服务器显卡、驱动、可用显存、DCN 前后向。另按手册第 3 节下载并校验官方 SPyNet。若要求原生 MMCV，需经过验证的旧环境|Exp03、04|
 |真实红外|核对真实序列、帧顺序、位深、裁剪、参考中心帧及历史 R5/R10/R20/R30/R50、LocalStd 程序、窗口和汇总定义|VIII|
-|运动|正式运动量算法、单位、分组粒度、阈值和 Low/Medium/High 序列清单。历史 Spatial Res、Learned Direct、MTRC-Net 的逐图 Q30 统计、权重和实验来源|IX|
+|运动|公开测试仅 6 个序列。运动量算法、单位、粒度与分组规则待作者确定，不预设阈值或强行分组。历史 Spatial Res、Learned Direct、MTRC-Net 的逐图 Q30 统计、权重和实验来源|IX|
 
-请作者确认外部方法的 General→Block 初始化关系、微调轮数、验证选优标准、视频容量、DCN 后端、SPyNet 来源、真实红外选用哪套训练权重。当前默认独立训练、val MAE、light、torchvision、随机 SPyNet、General 用于真实红外。均是本次工程方案。原生 MMCV 与 torchvision 的数值差异、作者采用哪套协议须另行确认。正式 README 明示发布的 stage2_model.pt 不代表历史 Spatial Res。
+外部方法先只训练 General，按 General 验证盲元 PSNR 选优，同一权重直接测四档 Block-v1，使用 pooled 统计。视频为 standard，BasicVSR++ 使用 torchvision、官方 SPyNet 与全程联合训练。服务器需用 production-smoke 复测整帧显存与算子。General→Block 微调暂缓，等待作者确定后续范围与预算。真实红外使用 General 最佳权重，数据与原程序仍需作者提供。未核验原生 MMCV 与 torchvision 的逐数值一致性。正式 README 明示发布的 stage2_model.pt 不代表历史 Spatial Res。
 
 ## 缺失协议的接入方式
 

@@ -145,8 +145,9 @@ def build_basicvsrpp(
     if frame_count != 5:
         raise ValueError(f"BasicVSR++ experiment requires five input frames, got {frame_count}")
     BasicVSRPlusPlus = upstream.basicvsr_class(backend)
-    if spynet and not Path(spynet).is_file():
-        raise FileNotFoundError(spynet)
+    from .spynet import official_state, verify_loaded
+
+    state = official_state(spynet) if spynet else None
     model = BasicVSRPlusPlus(
         mid_channels=num_features,
         num_blocks=num_blocks,
@@ -154,6 +155,11 @@ def build_basicvsrpp(
         spynet_pretrained=spynet or None,
         cpu_cache_length=frame_count + 1,
     )
+    if state is not None:
+        model.spynet_audit = verify_loaded(model.spynet, state)
+        print("SPyNet", model.spynet_audit, flush=True)
+    else:
+        model.spynet_audit = {"initialization": "random"}
     return VideoModelAdapter(
         model,
         input_channels=3,

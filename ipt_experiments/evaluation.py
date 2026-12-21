@@ -348,8 +348,16 @@ def real_metrics(paths, out, rows):
 
 def evaluate_experiment(experiment_id, experiment, paths, target, device_name=None, action="evaluate"):
     from .settings import targets
+    from . import selection, provenance
 
-    if target not in targets(paths, experiment):
+    real_infer = (
+        action == "infer"
+        and target == "real_ir"
+        and paths.real_ir_root
+        and paths.training_dataset == "general"
+        and experiment["model"] != "trcm"
+    )
+    if not real_infer and target not in targets(paths, experiment):
         raise ValueError(f"{target} is outside this training/evaluation matrix")
     root = paths.run(experiment)
     files, _ = weights(paths, experiment)
@@ -364,6 +372,23 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         "verification_only", False
     ):
         raise ValueError("Inference configuration differs from training")
+    adaptation = "block_v1_finetune" if experiment.get("finetune") else "none"
+    if (
+        snapshot["training_dataset"] != paths.training_dataset
+        or snapshot["run_id"] != paths.run_id
+        or snapshot.get("adaptation", "none") != adaptation
+        or experiment["training_dataset"] != paths.training_dataset
+        or snapshot["experiment_id"] != experiment_id
+    ):
+        raise ValueError("Wrong training dataset, run or adaptation")
+    revision = provenance.revision()
+    if experiment["model"] == "trcm":
+        chosen = {"metric": "blockv1_trc", "sha256": status["sha256"][str(files[-1])]}
+    else:
+        chosen = {
+            k: dict(metric=r["metric"], **r["selected"])
+            for k, r in selection.report(root, experiment)[0].items()
+        }
     rows = manifest.test_manifest(paths, target)
     dataset = "block_v1" if target in manifest.SEVERITIES else target
     hashes = {str(f): status["sha256"][str(f)] for f in files}
@@ -387,6 +412,7 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
     else:
         write_csv(listing, rows)
     marker = out / "predicted.json"
+    inference_record = out / "inference.json"
 
     def prediction_hashes(row):
         name = row["image"]
@@ -399,6 +425,7 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         if action == "score":
             raise FileNotFoundError(f"Missing complete predictions: {out}")
         predict(experiment, root, files, rows, out, device_name)
+        _atomic_json(inference_record, dict(revision=revision, selection=chosen, checkpoint=hashes))
         _atomic_json(marker, {r["image"]: prediction_hashes(r) for r in rows})
     predicted = {
         p.relative_to(out / "predictions").as_posix() for p in (out / "predictions").rglob("*") if p.is_file()
@@ -407,6 +434,9 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         marker.read_text()
     ):
         raise ValueError(f"Prediction coverage mismatch or modified images: {out}")
+    inference = json.loads(inference_record.read_text())
+    if inference["checkpoint"] != hashes or inference["selection"] != chosen:
+        raise ValueError("Prediction provenance mismatch")
     if action == "infer":
         return out / "predictions"
     if target == "real_ir":
@@ -439,14 +469,19 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
                 }
             protocol = "Trainer_BlockV1.validate regions, FP32 predictions, pooled SSE"
     summary = dict(
-        **snapshot,
+        **dict(snapshot, adaptation=adaptation),
         model=experiment["model"],
         variant=experiment.get("variant", "default"),
         test_dataset=dataset,
         split="test",
         severity=target,
         checkpoint=hashes,
+        checkpoint_sha256=hashes[str(files[-1])],
         checkpoint_id=ckpt,
+        selection=chosen,
+        evaluation_revision=revision,
+        inference_revision=inference["revision"],
+        inference_gpu=json.loads((out / "gpu.json").read_text()),
         manifest=str(listing),
         manifest_sha256=sha256(listing),
         ids_sha256=manifest.digest(manifest.ids(rows)),

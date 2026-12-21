@@ -35,7 +35,9 @@ export MTRC_IPT_GENERAL_ROOT=/root/Qtt/MTRC-Net/data
 export MTRC_IPT_BLOCK_V1_ROOT=/root/Qtt/MTRC-Net/data_block_v1
 export MTRC_IPT_CHECKPOINT_ROOT=/root/Qtt/MTRC-Net/results
 export MTRC_IPT_RESULTS_ROOT=/root/Qtt/MTRC-IPT-Results
-export MTRC_IPT_CAPACITY=light
+export MTRC_IPT_CAPACITY=standard
+export MTRC_IPT_SPYNET="$HOME/.cache/mtrc-ipt/spynet_20210409-c6c1bd09.pth"
+unset MTRC_IPT_CONFIG MTRC_IPT_INIT_GENERAL_RUN
 export IPT_GPU=cuda:0
 R="$MTRC_IPT_RESULTS_ROOT"
 RUN="ipt-$(date +%Y%m%d-%H%M%S)"
@@ -58,6 +60,23 @@ ipt_cli() { python -Bu -m ipt_experiments.cli "$@"; }
 若系统没有 python3.11，可在现有 conda 上执行 `conda create -y -n mtrc_ipt_core python=3.11`，再设 `export IPT_PYTHON="$(conda run -n mtrc_ipt_core python -c 'import sys; print(sys.executable)')"`。setup 只在当前工程 .venv-ipt 安装，已有目录须确认属于本工程。所用 PyTorch 2.10.0、torchvision 0.25.0 为 cu128 构建，依赖可兼容的 NVIDIA 驱动。无须安装完整 BasicSR、MMEditing。使用 mmcv 1.5.3 的 Python 工具和 torchvision DCNv2。系统需有 OpenCV 所需的 libGL 和 GLib。禁止在正式 MTRC 环境直接执行安装。
 
 ## 3 资产核对与运行方案
+
+只在仓库外存放权重。下列命令下载固定仓库指向的官方文件。已有同名文件时先验证，摘要不一致时停止，保留现场。离线可先把同一文件复制到该路径。
+
+```bash
+mkdir -p "$(dirname "$MTRC_IPT_SPYNET")"
+URL=https://download.openmmlab.com/mmediting/restorers/basicvsr/spynet_20210409-c6c1bd09.pth
+SHA=c6c1bd09b52d05ba17f3e701f549d6faf5e314aabce8ae462c1c171a8d6c4914
+if [[ ! -e "$MTRC_IPT_SPYNET" ]]; then
+    tmp="$(mktemp "$(dirname "$MTRC_IPT_SPYNET")/spynet.XXXXXX")"
+    curl -fL --retry 3 "$URL" -o "$tmp"
+    printf '%s  %s\n' "$SHA" "$tmp" | sha256sum -c -
+    mv "$tmp" "$MTRC_IPT_SPYNET"
+fi
+printf '%s  %s\n' "$SHA" "$MTRC_IPT_SPYNET" | sha256sum -c -
+```
+
+检查数据树、初始化权重和计划。
 
 ```bash
 G="$MTRC_IPT_GENERAL_ROOT"
@@ -83,8 +102,8 @@ ipt_cli dry-run --strict --run-id "$RUN"
 
 下列可选方案必须在预检前选定，同一 run_id 的恢复、推理和汇总保持相同设置。更改默认参数时复制 TOML 到结果根下的独立文件，通过 `export MTRC_IPT_CONFIG="$L/experiments.toml"` 指定。保留原件。不要将 verification_only 用作正式配置。
 
-- 视频上游构造容量用 `export MTRC_IPT_CAPACITY=standard`。SPyNet 预训练用 `export MTRC_IPT_SPYNET=/实际权重绝对路径`。未指定时随机初始化。
-- 微调需先完成对应 General 任务并保存其 run_id。再设 `export MTRC_IPT_INIT_GENERAL_RUN="$GENERAL_RUN"`，使用新的 run_id 和 --datasets block_v1。不要与尚未完成的源任务同时提交。表格按 run_id 汇总，需分别保留源 General 和微调 Block 的报告。
+- 未设置容量时默认为 standard，EDVR 64 通道、8 变形组，BasicVSR++ 64 通道、每分支 7 块。SPyNet 默认使用上面的缓存文件，从第一步按 1e-4 联合训练。缺失、摘要错误或参数不匹配立即报错。调试才使用 `MTRC_IPT_CAPACITY=light` 或 `MTRC_IPT_SPYNET=random`，另取 run_id。
+- 默认计划应有 General 的 4 个外部模型和 Block-v1 的 2 个消融。上限依次为 100、100+60、100、100、10、10，共 480 轮。外部每阶段以 `[selection].general` 指定的验证指标独立选优，默认最高 val_blind_psnr。连续 15 轮不改善即停，min_delta=0，平局不重置。消融保持正式预算和最低 L_TRC。第一阶段不执行外部模型的 Block-v1 训练。
 - 有单独兼容环境时以 MTRC_IPT_EDVR_PYTHON、MTRC_IPT_BASICVSRPP_PYTHON 指定 Python 3.11 解释器绝对路径。launch 按任务调用。直接 smoke、run、infer、score、evaluate 要用相应解释器。原生 mmcv-full 路线需要匹配的独立构建且在独立 TOML 指定 dcn_backend="mmcv"，该路线本地未验证。
 
 ## 4 CUDA、关键算子与正式清单
@@ -96,20 +115,37 @@ python -B -m pytest -q tests 2>&1 | tee "$L/unit.log"
 ipt_cli smoke --gpu "$IPT_GPU" --components edvr basicvsrpp
 ```
 
-预检执行全矩阵路径检查、模型反传、两种视频网络 512×640 推理并创建 General 与四档清单。若只能启动子集，显式执行相应 dry-run --strict、smoke --components 和 `ipt_cli manifest --target Q30` 等子命令。核对 manifests 下每档 461 个相同中心帧与共享 GT。检查 BF16、显存和磁盘，面向正式 GPU 评估能否同时容纳训练、整帧验证和推理。请使用与 nvidia-smi 对应的物理卡号，避免外部 CUDA_VISIBLE_DEVICES 重编号。
+预检执行全矩阵路径检查、模型反传、两种视频网络 512×640 推理并创建 General 与四档清单。若只能启动子集，显式执行相应 dry-run --strict、smoke --components 和 `ipt_cli manifest --target Q30` 等子命令。核对 manifests 下每档 461 个相同中心帧与共享 GT。检查 BF16、显存和磁盘，面向正式 GPU 评估能否同时容纳训练、整帧验证和推理。检查预检日志中的链接、SHA256、SPyNet 匹配数 60 和两份空键列表。命令行 cuda:N 对应 nvidia-smi 物理编号。程序按 UUID 将其映射为可见的 torch 逻辑编号，外部模型调用 set_device，Stage-3 子进程只暴露对应 UUID 并核对逻辑设备 0。启动前检查 CUDA_VISIBLE_DEVICES 和各物理卡可见性。
 
-## 5 六组限量短测
+## 5 限量短测与 SERVER_ONLY 校准
 
 ```bash
 V="$R/verification/$RUN"
 mkdir -p "$V"
-python -Bu scripts/verify_pipeline.py --folder "$V/synthetic" --gpu "$IPT_GPU" \
-    2>&1 | tee "$L/synthetic.log"
-python -Bu scripts/verify_pipeline.py --folder "$V/stage3" --gpu "$IPT_GPU" --stage3-subset 4 \
-    2>&1 | tee "$L/stage3-check.log"
+python -Bu scripts/verify_pipeline.py --mode quick --real-init --folder "$V/quick" --gpu "$IPT_GPU" 2>&1 | tee "$L/quick.log"
+python -Bu scripts/verify_pipeline.py --mode production-smoke --folder "$V/external" --gpu "$IPT_GPU" \
+    --experiments exp01_bpcnet exp02_wbtsn exp03_edvr exp04_basicvsrpp 2>&1 | tee "$L/external.log"
+python -Bu scripts/verify_pipeline.py --mode production-smoke --folder "$V/stage3" --gpu "$IPT_GPU" \
+    --experiments exp05_trcm_point_sampling exp06_trcm_without_explicit_differences 2>&1 | tee "$L/stage3.log"
+find "$V" -name gpu.json -print -exec cat {} \; > "$L/peaks.log"
 ```
 
-每次指定不存在的新子目录。第一次使用合成数据跑 10 项、22 次评价。第二次只复制 Block-v1 首个序列的 8 张 train、5 张 val、5 张 Q30 帧及对应 GT、坐标，调用真实权重。按 224、batch 4 每轮更新一次，运行两轮，验证与推理保留原分辨率。程序会在第一轮后注入一次受控中断，WBTSN 分两阶段注入，最终应打印 PASS。查看各自 verification.log 和 results/runs 下日志。无真实数据时可用 --real-init 配合合成帧先验证权重。所有短测仅用于验证软件，禁止并入正式结果。
+每个 --folder 指定不存在的新目录。quick 为合成数据、0 worker 和缩小批次，检查 6 项训练与 22 次评价。production-smoke 用真实文件副本、真实初始化和正式模型设置，外部 4 项训练对应 20 次评价，消融 2 项对应 2 次评价。去掉 --experiments 也可一次跑完。短测各阶段两轮，正式规格短测每轮一次更新，第一轮后受控中断并恢复。WBTSN 两阶段分别检查。外部训练只读取 General，四档直接测试复用原最佳。消融使用 8 张训练图、5 张验证图和 5 张 Q30 图，训练 batch 4、224、12 个持久化 worker，按 512×640 验证并重载最佳权重执行完整 original_fp32 推理。旧 --stage3-subset 只用于 quick 调试。
+
+确认 PASS，核对 effective.json、verification.log、各任务 model.json、stage2_model.json、config_snapshot.json 和 epochs.csv。外部默认 4 个 worker。实际 SPyNet 摘要、DCN、容量、批量、裁剪、学习率、冻结哈希及恢复轮次须符合正式配置。短测的 verification_only 数据与输出独立，禁止进入正式表格。
+
+按模型读取 runs 下 gpu.json 的 training、validation 及 evaluation 下的 inference。记录 peak_allocated_mib、peak_reserved_mib、物理卡、逻辑卡、UUID、型号、CUDA 和 BF16。用目标服务器各阶段实测最大需求加运行余量，编辑独立 TOML 的 [gpu_min_free_mib]，正式启动前重跑计划。初始值仅供排队，单位 MiB。
+
+|bpcnet|wbtsn|edvr_standard|basicvsrpp_standard|point_sampling|without_explicit_differences|
+|---:|---:|---:|---:|---:|---:|
+|3072|4096|4096|5120|12288|12288|
+
+```bash
+cp -n ipt_experiments/config/experiments.toml "$L/experiments.toml"
+export MTRC_IPT_CONFIG="$L/experiments.toml"
+# 在该副本中填写实际显存门槛后复查计划
+ipt_cli dry-run --strict --run-id "$RUN"
+```
 
 ## 6 单任务、并发和全矩阵启动
 
@@ -124,16 +160,16 @@ IPT_SESSION="ipt-$RUN" scripts/launch_server.sh --strict --run-id "$RUN" \
 
 ```bash
 IPT_SESSION="ipt-$RUN" scripts/launch_server.sh --strict --run-id "$RUN" --gpu auto \
-  --experiments exp03_edvr exp04_basicvsrpp --datasets general block_v1
+  --experiments exp03_edvr exp04_basicvsrpp --datasets general
 ```
 
-一次启动全部 10 个允许任务，未配置真实红外时自动评价 22 个目标。tmux 会显示调度日志位置。
+一次启动第一阶段全部 6 个任务，自动完成 4 个 General、16 个跨数据集 Block-v1 和 2 个消融 Q30 评价。Q30 已含区域和深度。真实红外与运动额外统计。tmux 会显示调度日志位置。
 
 ```bash
 IPT_SESSION="ipt-$RUN" scripts/launch_server.sh --strict --run-id "$RUN" --gpu auto
 ```
 
-若只需前台训练，执行 `ipt_cli run --run-id "$RUN" --experiment exp01_bpcnet --dataset general --gpu auto`。加 --with-evaluation 可自动评价。直接 run 指定 cuda:N 会直接使用该卡。launch 每卡一个任务，默认使用率需低于 20%，空闲显存至少 2048 MiB，每 60 秒检查。此阈值只供排队，无法保证大模型能放入显存。按服务器短测实测容量在启动前提高 runtime.memory_reserve_mib，可用 max_parallel_jobs 限制并发。
+若只需前台训练，执行 `ipt_cli run --run-id "$RUN" --experiment exp01_bpcnet --dataset general --gpu auto`。加 --with-evaluation 可自动评价。直接 run 指定 cuda:N 时检查空闲显存，不足则报错。launch 每卡一个任务，默认利用率低于 20%，空闲显存至少为该模型门槛和 2048 MiB 全局下限的较大值，每 60 秒复查，可用 max_parallel_jobs 限制并发。短测用下限进行校准。出现 OOM 保留日志，换足够大的 GPU，禁止自动降低 batch、裁剪、模型容量或推理精度。
 
 ## 7 监控和恢复
 
@@ -156,21 +192,25 @@ IPT_SESSION="ipt-$RUN" scripts/launch_server.sh --strict --run-id "$RUN" --gpu a
 
 按最近完整 epoch 恢复。外部模型用 last.pt，WBTSN 按 stage1、stage2 依次恢复，TRCM 用 model_stage2/latest.pt。训练已完成且哈希一致的任务跳过训练，重新检查评价，已完整预测的目标复用预测。若缺少正式 best、配置有变、哈希不符，先排查并保留旧目录，禁止重命名 latest 充当 best。仅需补评可使用下一节命令。
 
+每个外部阶段均写入 best_val_mae.pt、best_val_full_psnr.pt、best_val_blind_psnr.pt、last.pt 和与预设最佳字节一致的 best.pt。selection.json 记录各轮最佳分数、摘要与早停计数。WBTSN Stage II 冻结并核对 Stage I 正式最佳。达到上限或经核验的早停都能进入后续阶段及自动评价。只在 val 选优。
+
+config_snapshot.json、train_manifest.json 与 val_manifest.json 用于恢复。Git HEAD、四个子模块实际提交、源码、数据内容、初始化权重、模型配置、消融、光流来源或选优策略变化时拒绝原地续训。保留原目录，需新实验时执行 `RUN="ipt-$(date +%Y%m%d-%H%M%S)"`，重新设置 `L="$R/logs/$RUN"`，建目录并复查配置后按第 6 节启动。禁止直接编辑旧快照。
+
 ## 8 单独推理、评价和表格
 
 下面的任务应已有相应训练记录。infer 写预测，score 只读已完成的预测并计算指标，evaluate 按需推理并评价。选用实际完成的实验和 run_id。
 
 ```bash
-ipt_cli infer --experiment exp03_edvr --dataset block_v1 --target Q30 --run-id "$RUN" --gpu "$IPT_GPU"
-ipt_cli score --experiment exp03_edvr --dataset block_v1 --target Q30 --run-id "$RUN"
+ipt_cli infer --experiment exp03_edvr --dataset general --target Q30 --run-id "$RUN" --gpu "$IPT_GPU"
+ipt_cli score --experiment exp03_edvr --dataset general --target Q30 --run-id "$RUN"
 ipt_cli evaluate --experiment exp01_bpcnet --dataset general --target general --run-id "$RUN" --gpu "$IPT_GPU"
-ipt_cli evaluate-severities --experiment exp04_basicvsrpp --dataset block_v1 --run-id "$RUN" --gpu "$IPT_GPU"
+ipt_cli evaluate-severities --experiment exp04_basicvsrpp --dataset general --run-id "$RUN" --gpu "$IPT_GPU"
 ipt_cli evaluate --experiment exp05_trcm_point_sampling --dataset block_v1 --target Q30 --run-id "$RUN" --gpu "$IPT_GPU"
 ipt_cli tables --run-id "$RUN"
 ipt_cli results-index
 ```
 
-自动评价同样执行这些目标。若有正式真实红外数据和原始评价程序，先按 06 核对接口，再在同一 shell 配置下列实际路径。未落实的可选路径不要启用。
+--dataset 指训练集，--target 指测试目标。核对各外部模型五份 summary.json 的 training_dataset=general、adaptation=none、checkpoint_sha256 和完整 checkpoint 映射一致。WBTSN 同时核对 Stage I 与 II。检查 training_revision、inference_revision、evaluation_revision 和 report.json 的 sources。若有正式真实红外数据和原始评价程序，先按 06 核对接口，再在同一 shell 配置下列实际路径。未落实的可选路径不要启用。
 
 ```bash
 export MTRC_IPT_REAL_IR_ROOT="$REAL_SEQUENCE_DIR"
@@ -181,9 +221,9 @@ for method in exp01_bpcnet exp02_wbtsn exp03_edvr exp04_basicvsrpp; do
 done
 ```
 
-上例按默认 General 权重。作者选择 Block 权重时在独立 TOML 的 runtime.real_training_dataset 和命令中均使用 block_v1。若在训练前配好真实红外路径和程序，launch 会自动追加这些目标。只有数据时可先 infer。评估器不得在输出中漏掉或重复样本。
+使用同一 General 最佳。若在训练前配好真实红外路径和程序，launch 会自动追加这些目标。只有数据时可先 infer。评估器不得在输出中漏掉或重复样本。
 
-如已取得正式运动清单与三个历史方法的逐图 CSV 和元数据，设置以下两项。tables 会从当前 run_id 选择 EDVR 和 BasicVSR++ 的 Q30 记录。
+公开测试只有 6 个序列，等待作者确定运动量及分组粒度，禁止按结果选择阈值或强行分组。如已取得正式运动清单与三个历史方法的逐图 CSV 和元数据，设置以下两项。tables 会从当前 run_id 选择 EDVR 和 BasicVSR++ 的 Q30 记录。
 
 ```bash
 export MTRC_IPT_MOTION_MANIFEST="$APPROVED_MOTION_CSV"
@@ -200,6 +240,20 @@ ipt_cli table-ix --run-id "$RUN" --manifest "$MTRC_IPT_MOTION_MANIFEST" \
   --method mtrc_net="$D/mtrc_net.csv" --method edvr="$EDVR_Q30_CSV" \
   --method basicvsrpp="$BASICVSRPP_Q30_CSV"
 ```
+
+### 第二阶段预留入口，第一阶段禁止执行
+
+仅当作者后续决定专项微调时，使用独立 `finetune`，从已完成的 General 正式最佳开始。旧环境变量不能启动微调。默认 launch、run 和 --datasets block_v1 不会启动外部 Block-v1 训练。各视频模型在独立 TOML 的 [finetune.edvr] 或 [finetune.basicvsrpp] 可预设学习率。需明确给出新编号和轮次预算，WBTSN 另需 --epochs-stage2。以下只定义命令模板，不调用。
+
+```bash
+run_approved_video_finetune() {
+    ipt_cli finetune --experiment "$1" --from-general-run "$RUN" --run-id "$2" \
+        --epochs "$3" --gpu "$IPT_GPU" --with-evaluation
+    ipt_cli tables --run-id "$2" --adaptation block_v1_finetune
+}
+```
+
+微调按 Block-v1 val pooled 盲元 PSNR 选优，训练集目录为 block_v1，另记 adaptation=block_v1_finetune。默认 tables 仅汇总直接评价和两项消融。Table IX 不混用两类视频权重。历史来源接口见 06。
 
 ## 9 故障定位与保存
 

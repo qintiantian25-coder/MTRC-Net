@@ -1,6 +1,5 @@
-schema_version = 1
+schema_version = 2
 frame_count = 5
-
 
 [runtime]
 seed = 20261221
@@ -8,18 +7,45 @@ workers = 4
 status_every_steps = 20
 device = "auto"
 amp = false
-real_training_dataset = "general"
 max_utilization = 20
 resume = true
 max_parallel_jobs = 0
 poll_seconds = 60
 memory_reserve_mib = 2048
 
+[early_stopping]
+patience = 15
+min_delta = 0.0
+
+# Only the separate finetune command can use these optional overrides.
+# The epoch limit is required on that command, never inherited from phase one.
+[finetune.edvr]
+# learning_rate = 0.00001
+
+[finetune.basicvsrpp]
+# learning_rate = 0.00001
+
+[selection]
+general = "val_blind_psnr"
+block_v1 = "val_blind_psnr"
+
+# Initial scheduling limits, in MiB. Calibrate on the deployment GPU with production-smoke.
+[gpu_min_free_mib]
+bpcnet = 3072
+wbtsn = 4096
+edvr_standard = 4096
+basicvsrpp_standard = 5120
+edvr_light = 3072
+basicvsrpp_light = 4096
+point_sampling = 12288
+without_explicit_differences = 12288
+
 [experiments.exp01_bpcnet]
 name = "Exp01 BPCNet"
 model = "bpcnet"
+training_dataset = "general"
 enabled = true
-epochs = 200
+epochs = 100
 batch_size = 2
 patch_size = 256
 learning_rate = 0.00003
@@ -27,9 +53,10 @@ learning_rate = 0.00003
 [experiments.exp02_wbtsn]
 name = "Exp02 WBTSN Stage I + Stage II"
 model = "wbtsn"
+training_dataset = "general"
 enabled = true
-epochs_stage1 = 200
-epochs_stage2 = 200
+epochs_stage1 = 100
+epochs_stage2 = 60
 batch_size_stage1 = 2
 batch_size_stage2 = 2
 patch_size = 256
@@ -46,34 +73,37 @@ discriminator_updates = 1
 [experiments.exp03_edvr]
 name = "Exp03 EDVR"
 model = "edvr"
-variant = "light"
+training_dataset = "general"
+variant = "standard"
 enabled = true
-epochs = 200
+epochs = 100
 batch_size = 1
 patch_size = 128
 learning_rate = 0.0001
-num_features = 32
+num_features = 64
 num_extract_blocks = 5
 num_reconstruct_blocks = 10
-deformable_groups = 4
+deformable_groups = 8
 
 [experiments.exp04_basicvsrpp]
 name = "Exp04 BasicVSR++"
 model = "basicvsrpp"
-variant = "light"
+training_dataset = "general"
+variant = "standard"
 dcn_backend = "torchvision"
-spynet_pretrained = ""
+spynet_pretrained = "~/.cache/mtrc-ipt/spynet_20210409-c6c1bd09.pth" # or "random"
 enabled = true
-epochs = 200
+epochs = 100
 batch_size = 1
 patch_size = 256
 learning_rate = 0.0001
-num_features = 32
+num_features = 64
 num_blocks = 7
 
 [experiments.exp05_trcm_point_sampling]
 name = "Exp05 TRCM Point Sampling (1×1)"
 model = "trcm"
+training_dataset = "block_v1"
 variant = "point_sampling"
 enabled = true
 epochs = 10
@@ -87,6 +117,7 @@ stage1_checkpoint_key = "stage1_checkpoint"
 [experiments.exp06_trcm_without_explicit_differences]
 name = "Exp06 TRCM Without Explicit Differences"
 model = "trcm"
+training_dataset = "block_v1"
 variant = "without_explicit_differences"
 enabled = true
 epochs = 10
@@ -97,9 +128,18 @@ formal_config = "stage3.cfg"
 initial_checkpoint_key = "trcm_init_checkpoint"
 stage1_checkpoint_key = "stage1_checkpoint"
 
+[light.edvr]
+num_features = 32
+deformable_groups = 4
+
+[light.basicvsrpp]
+num_features = 32
+num_blocks = 7
+
 [standard.edvr]
 num_features = 64
 deformable_groups = 8
 
 [standard.basicvsrpp]
 num_features = 64
+num_blocks = 7

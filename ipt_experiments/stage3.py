@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ import torch
 
 from models.stage3_trcm import TRCM_TRAINABLE_TOP
 
+from .gpu import Peaks
 from .training import (
     _append_epoch_csv,
     _atomic_json,
@@ -95,6 +97,26 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     if not len(train_loader) or not len(val_loader):
         raise ValueError("Empty Stage-3 train or validation loader (check drop_last)")
     root = Path(config.save_dir)
+    peaks = Peaks(root, torch.device("cuda", torch.cuda.current_device()))
+    if (
+        peaks.info["physical_gpu"] != int(os.environ["MTRC_IPT_PHYSICAL_GPU"])
+        or peaks.info["logical_gpu"] != 0
+    ):
+        raise RuntimeError(f"Stage-3 GPU binding mismatch: {peaks.info}")
+    _atomic_json(
+        root / "model.json",
+        dict(
+            model=type(trainer.model).__name__,
+            trainer=type(trainer).__name__,
+            batch_size=train_loader.batch_size,
+            patch_size=config.patch_size,
+            workers=train_loader.num_workers,
+            persistent_workers=train_loader.persistent_workers,
+            variant=config.ablation_mode,
+            learning_rate=config.lr,
+            precision="original_fp32",
+        ),
+    )
     folder = Path(trainer.checkpoint_path)
     best = folder / "model_best_blockv1_trc.pt"
     if config.resume_mode == "resume":
@@ -130,7 +152,8 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
         t0 = time.monotonic()
         step = trainer.global_step
         trainer.ipt_losses = []
-        trainer.global_step = trainer.train(train_loader, train_log, step)
+        with peaks.measure("training"):
+            trainer.global_step = trainer.train(train_loader, train_log, step)
         if not trainer.ipt_losses or trainer.global_step <= step:
             raise RuntimeError("No finite Stage-3 updates")
         after = audit(trainer)
@@ -149,7 +172,8 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
             val_trc=None,
         )
         if epoch == 0 or (epoch + 1) % config.val_period == 0 or epoch + 1 == config.num_epochs:
-            result = trainer.validate(val_loader, val_log, epoch)
+            with peaks.measure("validation"):
+                result = trainer.validate(val_loader, val_log, epoch)
             record.update(val_psnr=result["val_psnr"], val_trc=result["blockv1_val_trc"])
             if not all(math.isfinite(record[k]) for k in ("val_psnr", "val_trc")):
                 raise FloatingPointError("Non-finite Stage-3 validation")

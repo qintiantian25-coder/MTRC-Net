@@ -103,6 +103,29 @@ def test_motion_group_table_pools_regions_and_requires_all_manifest_sequences(tm
     )
     assert float(mtrc_full["psnr"]) > float(mtrc_full["baseline_psnr"])
     assert int(mtrc_full["centers"]) == 1
+    for method in ("edvr", "basicvsrpp"):
+        meta = methods[method].with_suffix(".json")
+        source = json.loads(meta.read_text())
+        source.update(
+            training_dataset="general",
+            adaptation="none",
+            severity="Q30",
+            test_dataset="block_v1",
+            checkpoint_sha256="a" * 64,
+        )
+        meta.write_text(json.dumps(source))
+    direct = evaluate_table_ix(paths, manifest, methods, adaptation="none")
+    for method in ("edvr", "basicvsrpp"):
+        meta = methods[method].with_suffix(".json")
+        source = json.loads(meta.read_text())
+        source.update(training_dataset="block_v1", adaptation="block_v1_finetune", checkpoint_sha256="b" * 64)
+        meta.write_text(json.dumps(source))
+        if method == "edvr":
+            with pytest.raises(ValueError, match="adaptation"):
+                evaluate_table_ix(paths, manifest, methods)
+    tuned = evaluate_table_ix(paths, manifest, methods, adaptation="block_v1_finetune")
+    assert tuned != direct
+    assert "block_v1_finetune" in tuned.read_text() and "block_v1_finetune" not in direct.read_text()
     methods["edvr"].write_text(improved.replace("Q30", "Q12"))
     with pytest.raises(ValueError, match="requires Q30"):
         evaluate_table_ix(paths, manifest, methods)

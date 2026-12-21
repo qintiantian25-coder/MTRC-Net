@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import torch
 
+from . import gpu as hardware
 from .data import _read_gray, _to_tensor
 from .models import build_model, build_wbtsn_stage2, image_output
 from .training import _load_checkpoint, _model_state, sha256
@@ -56,9 +57,12 @@ def load_predictor(exp, root, files, device):
 
 @torch.inference_mode()
 def predict(exp, root, files, rows, out, device_name):
-    if device_name in ("auto", None):
-        device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
-    device = torch.device(device_name)
+    device = hardware.resolve(device_name)
+    with hardware.Peaks(out, device).measure("inference"):
+        return _predict(exp, root, files, rows, out, device)
+
+
+def _predict(exp, root, files, rows, out, device):
     predictor = load_predictor(exp, root, files, device)
     temporal = exp["model"] in ("edvr", "basicvsrpp", "trcm")
     for row in rows:

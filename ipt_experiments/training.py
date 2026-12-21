@@ -18,7 +18,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .data import PairedFrameDataset
-from .metrics import reconstruction_metrics
+from . import gpu as hardware, selection
+from .validation import ValidationFrames, validate
 from .models import build_model, build_wbtsn_stage2, image_output
 from .settings import Paths, load_experiment_config
 
@@ -71,6 +72,10 @@ def _model_state(checkpoint: dict[str, Any]) -> dict[str, torch.Tensor]:
 
 
 def _loader(dataset: PairedFrameDataset, batch_size: int, workers: int, shuffle: bool) -> DataLoader:
+    if shuffle and load_experiment_config().get("verification_mode") == "production-smoke":
+        if len(dataset) < batch_size:
+            raise ValueError("Not enough training samples for a full production batch")
+        dataset = torch.utils.data.Subset(dataset, range(batch_size))
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -151,25 +156,6 @@ def _seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def _validate(model: torch.nn.Module, loader: DataLoader, device: torch.device, sequence: bool = False):
-    model.eval()
-    mae_values, psnr_values = [], []
-    with torch.inference_mode():
-        for inputs, target, _ in loader:
-            inputs = inputs.to(device, non_blocking=True)
-            target = target.to(device, non_blocking=True)
-            prediction = image_output(model(inputs))
-            values = reconstruction_metrics(prediction, target)
-            mae_values.append(values["mae"])
-            psnr_values.append(values["psnr"])
-    if not mae_values:
-        raise ValueError("Validation set contains no batches")
-    return {
-        "val_mae": float(np.mean(mae_values)),
-        "val_psnr": float(np.mean(psnr_values)),
-    }
 
 
 def _append_epoch_csv(path: Path, record: dict[str, Any]) -> None:
@@ -266,7 +252,11 @@ def _train_wbtsn_stage2(
 
     stage1_hash = sha256(stage1_best)
     base_model = build_model("wbtsn", experiment, 5).to(device)
-    base_ckpt = _load_checkpoint(stage1_best, device)
+    snapshot_hash = sha256(run_dir / "config_snapshot.json")
+    metric = experiment["selection_metric"]
+    stage1_selection, _ = selection.verify(run_dir / "stage1", metric, snapshot_hash)
+    peaks = hardware.Peaks(run_dir, device)
+    base_ckpt = _load_checkpoint(stage1_best, torch.device("cpu"))
     base_model.load_state_dict(_model_state(base_ckpt))
     del base_ckpt
     base_model.eval()
@@ -277,7 +267,7 @@ def _train_wbtsn_stage2(
     generator, discriminator = build_wbtsn_stage2(experiment)
     generator, discriminator = generator.to(device), discriminator.to(device)
     train_set = PairedFrameDataset(data_root, "train", int(experiment["patch_size"]))
-    val_set = PairedFrameDataset(data_root, "val")
+    val_set = ValidationFrames(data_root, False)
     train_loader = _loader(train_set, int(experiment["batch_size_stage2"]), int(runtime["workers"]), True)
     val_loader = _loader(val_set, 1, int(runtime["workers"]), False)
 
@@ -291,6 +281,16 @@ def _train_wbtsn_stage2(
         lr=float(experiment["learning_rate_stage2_discriminator"]),
         betas=(0.5, 0.999),
     )
+    _atomic_json(
+        run_dir / "stage2_model.json",
+        dict(
+            workers=train_loader.num_workers,
+            batch_size=train_loader.batch_size,
+            stage1_sha256=stage1_hash,
+            stage1_selected=stage1_selection["selected"],
+            selection_metric=metric,
+        ),
+    )
     criterion = torch.nn.BCEWithLogitsLoss()
     discriminator_updates = int(experiment["discriminator_updates"])
     if discriminator_updates < 1:
@@ -301,9 +301,18 @@ def _train_wbtsn_stage2(
     best_mae = float("inf")
     global_step = 0
 
+    winners, stop = {}, {}
     if runtime["resume"] and last_path.is_file():
+        meta, _ = selection.verify(last_path.parent, metric, snapshot_hash)
+        winners, stop = meta["winners"], meta["early_stopping"]
         state = _load_checkpoint(last_path, torch.device("cpu"))
-        if state.get("experiment_config") not in (None, experiment):
+        if (
+            state["early_stopping"] != stop
+            or state["config_sha256"] != snapshot_hash
+            or state["epoch"] + 1 != meta["last"]["epoch"]
+        ):
+            raise ValueError("WBTSN resume state mismatch")
+        if state.get("experiment_config") != experiment:
             raise ValueError(f"WBTSN Stage II checkpoint configuration differs from {experiment_id}")
         if state["stage1_sha256"] != stage1_hash:
             raise ValueError("Stage I changed during Stage II")
@@ -321,10 +330,11 @@ def _train_wbtsn_stage2(
         generator.load_state_dict(warm["generator_state_dict"])
         discriminator.load_state_dict(warm["discriminator_state_dict"])
 
-    def save_stage2(epoch: int):
+    def save_stage2(epoch: int, record):
         state = {
             "checkpoint_version": 1,
             "stage1_sha256": stage1_hash,
+            "stage1_selected": stage1_selection["selected"],
             "generator_state_dict": generator.state_dict(),
             "discriminator_state_dict": discriminator.state_dict(),
             "g_optimizer_state_dict": g_optimizer.state_dict(),
@@ -339,109 +349,101 @@ def _train_wbtsn_stage2(
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_state": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
         }
-        if is_best:
-            _save_checkpoint(best_path, state)
-        _save_checkpoint(last_path, state)
+        selection.save(last_path.parent, state, record, winners, metric, snapshot_hash, stop)
 
     for epoch in range(start_epoch, int(experiment["epochs_stage2"])):
+        if stop.get("stopped"):
+            break
         started = time.monotonic()
-        generator.train()
-        discriminator.train()
-        losses = []
-        for inputs, target, _ in train_loader:
-            inputs, target = inputs.to(device), target.to(device)
-            with torch.no_grad():
-                smooth = image_output(base_model(inputs))
-            prediction_residual = generator(smooth, inputs)
-            restored = smooth + prediction_residual
-            true_residual = target - smooth
+        with peaks.measure("training"):
+            generator.train()
+            discriminator.train()
+            losses = []
+            for inputs, target, _ in train_loader:
+                inputs, target = inputs.to(device), target.to(device)
+                with torch.no_grad():
+                    smooth = image_output(base_model(inputs))
+                prediction_residual = generator(smooth, inputs)
+                restored = smooth + prediction_residual
+                true_residual = target - smooth
 
-            discriminator.requires_grad_(False)
-            real_logits = discriminator(target).detach()
-            fake_logits = discriminator(restored)
-            g_loss = (
-                float(experiment["lambda_l1_residual"]) * F.l1_loss(prediction_residual, true_residual)
-                + float(experiment["lambda_l1_final"]) * F.l1_loss(restored, target)
-                + float(experiment["lambda_adversarial"])
-                * criterion(fake_logits - real_logits.mean(), torch.ones_like(fake_logits))
-            )
-            g_optimizer.zero_grad(set_to_none=True)
-            if not torch.isfinite(g_loss):
-                raise FloatingPointError(f"Non-finite WBTSN generator loss at step {global_step}")
-            g_loss.backward()
-            _check_grad(generator)
-            g_optimizer.step()
-            discriminator.requires_grad_(True)
-
-            discriminator_losses = []
-            for _ in range(discriminator_updates):
-                d_optimizer.zero_grad(set_to_none=True)
-                real_logits = discriminator(target)
-                fake_logits = discriminator(restored.detach())
-                d_loss = 0.5 * (
-                    criterion(real_logits - fake_logits.mean(), torch.ones_like(real_logits))
-                    + criterion(fake_logits - real_logits.mean(), torch.zeros_like(fake_logits))
+                discriminator.requires_grad_(False)
+                real_logits = discriminator(target).detach()
+                fake_logits = discriminator(restored)
+                g_loss = (
+                    float(experiment["lambda_l1_residual"]) * F.l1_loss(prediction_residual, true_residual)
+                    + float(experiment["lambda_l1_final"]) * F.l1_loss(restored, target)
+                    + float(experiment["lambda_adversarial"])
+                    * criterion(fake_logits - real_logits.mean(), torch.ones_like(fake_logits))
                 )
-                if not torch.isfinite(d_loss):
-                    raise FloatingPointError(
-                        f"WBTSN Stage II encountered non-finite discriminator loss at step {global_step}"
+                g_optimizer.zero_grad(set_to_none=True)
+                if not torch.isfinite(g_loss):
+                    raise FloatingPointError(f"Non-finite WBTSN generator loss at step {global_step}")
+                g_loss.backward()
+                _check_grad(generator)
+                g_optimizer.step()
+                discriminator.requires_grad_(True)
+
+                discriminator_losses = []
+                for _ in range(discriminator_updates):
+                    d_optimizer.zero_grad(set_to_none=True)
+                    real_logits = discriminator(target)
+                    fake_logits = discriminator(restored.detach())
+                    d_loss = 0.5 * (
+                        criterion(real_logits - fake_logits.mean(), torch.ones_like(real_logits))
+                        + criterion(fake_logits - real_logits.mean(), torch.zeros_like(fake_logits))
                     )
-                d_loss.backward()
-                _check_grad(discriminator)
-                d_optimizer.step()
-                discriminator_losses.append(float(d_loss.detach().item()))
-            global_step += 1
-            losses.append(float(g_loss.detach().item()))
-            if not math.isfinite(losses[-1]) or not all(math.isfinite(loss) for loss in discriminator_losses):
-                raise FloatingPointError(f"WBTSN Stage II encountered non-finite loss at step {global_step}")
-            status_every = int(runtime.get("status_every_steps", 20))
-            if status_every > 0 and global_step % status_every == 0:
-                _set_status(
-                    status_path,
-                    experiment_id=experiment_id,
-                    name=experiment["name"],
-                    stage="stage2",
-                    state="running",
-                    epoch=epoch + 1,
-                    total_epochs=int(experiment["epochs_stage2"]),
-                    global_step=global_step,
-                    train_loss=float(np.mean(losses)),
-                    best_checkpoint=str(best_path),
-                    last_checkpoint=str(last_path),
-                    error=None,
-                )
+                    if not torch.isfinite(d_loss):
+                        raise FloatingPointError(
+                            f"WBTSN Stage II encountered non-finite discriminator loss at step {global_step}"
+                        )
+                    d_loss.backward()
+                    _check_grad(discriminator)
+                    d_optimizer.step()
+                    discriminator_losses.append(float(d_loss.detach().item()))
+                global_step += 1
+                losses.append(float(g_loss.detach().item()))
+                if not math.isfinite(losses[-1]) or not all(
+                    math.isfinite(loss) for loss in discriminator_losses
+                ):
+                    raise FloatingPointError(
+                        f"WBTSN Stage II encountered non-finite loss at step {global_step}"
+                    )
+                status_every = int(runtime.get("status_every_steps", 20))
+                if status_every > 0 and global_step % status_every == 0:
+                    _set_status(
+                        status_path,
+                        experiment_id=experiment_id,
+                        name=experiment["name"],
+                        stage="stage2",
+                        state="running",
+                        epoch=epoch + 1,
+                        total_epochs=int(experiment["epochs_stage2"]),
+                        global_step=global_step,
+                        train_loss=float(np.mean(losses)),
+                        best_checkpoint=str(best_path),
+                        last_checkpoint=str(last_path),
+                        error=None,
+                    )
 
         if any(p.requires_grad or p.grad is not None for p in base_model.parameters()):
             raise RuntimeError("WBTSN Stage I was not frozen")
-        generator.eval()
-        mae_values, psnr_values = [], []
-        with torch.inference_mode():
-            for inputs, target, _ in val_loader:
-                inputs, target = inputs.to(device), target.to(device)
-                smooth = image_output(base_model(inputs))
-                restored = smooth + generator(smooth, inputs)
-                metrics = reconstruction_metrics(restored, target)
-                mae_values.append(metrics["mae"])
-                psnr_values.append(metrics["psnr"])
-        if not mae_values:
-            raise ValueError("WBTSN validation set contains no batches")
-        val_mae, val_psnr = float(np.mean(mae_values)), float(np.mean(psnr_values))
+        with peaks.measure("validation"):
+            val_metrics = validate(base_model, val_loader, device, paths.training_dataset, generator)
         record = {
             "epoch": epoch + 1,
             "total_epochs": int(experiment["epochs_stage2"]),
             "global_step": global_step,
             "train_loss": float(np.mean(losses)),
-            "val_mae": val_mae,
-            "val_psnr": val_psnr,
+            **val_metrics,
+            "selection_metric": metric,
             "epoch_seconds": time.monotonic() - started,
         }
         record["learning_rate"] = g_optimizer.param_groups[0]["lr"]
         record["stage"] = "stage2"
         print(record, flush=True)
-        is_best = val_mae < best_mae
-        if is_best:
-            best_mae = val_mae
-        save_stage2(epoch)
+        best_mae = min(best_mae, record["val_full_mae"])
+        save_stage2(epoch, record)
         _append_epoch_csv(run_dir / "epochs.csv", record)
         pause_for_test("stage2", epoch)
         _set_status(
@@ -470,9 +472,7 @@ def run_baseline(
     runtime = global_config["runtime"]
     _seed_everything(int(runtime["seed"]))
     device_spec = gpu or runtime["device"]
-    if device_spec == "auto":
-        device_spec = "cuda:0" if torch.cuda.is_available() else "cpu"
-    device = torch.device(device_spec)
+    device = hardware.resolve(device_spec)
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.set_device(device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -496,13 +496,7 @@ def run_baseline(
             sequence=sequence,
             minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
         )
-        val_set = PairedFrameDataset(
-            data_root,
-            "val",
-            frame_count=frame_count,
-            sequence=sequence,
-            minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
-        )
+        val_set = ValidationFrames(data_root, sequence)
         train_loader = _loader(
             train_set,
             int(config["batch_size_stage1" if model_name == "wbtsn" else "batch_size"]),
@@ -516,20 +510,53 @@ def run_baseline(
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
         epochs = int(config["epochs_stage1" if model_name == "wbtsn" else "epochs"])
+        schedule_steps = global_config.get("schedule_steps", {}).get(model_name, epochs * len(train_loader))
         scheduler = (
-            torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs * len(train_loader), eta_min=1e-6)
+            torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, schedule_steps, eta_min=1e-6)
             if not sequence
             else None
         )
         amp = bool(runtime["amp"]) and not sequence and device.type == "cuda"
         scaler = torch.amp.GradScaler("cuda", enabled=amp and not torch.cuda.is_bf16_supported())
-        print(f"{model_name}: {sum(p.numel() for p in model.parameters())} parameters", flush=True)
+        actual = dict(
+            model=model_name,
+            parameters=sum(p.numel() for p in model.parameters()),
+            learning_rate=learning_rate,
+            validation_workers=val_loader.num_workers,
+            schedule_steps=scheduler.T_max if scheduler else None,
+            workers=train_loader.num_workers,
+            batch_size=train_loader.batch_size,
+            patch_size=config["patch_size"],
+            selection_metric=config["selection_metric"],
+            validation_centers=len(val_set),
+            variant=config.get("variant", "default"),
+        )
+        if model_name == "basicvsrpp":
+            actual.update(
+                spynet=model.model.spynet_audit,
+                dcn_backend=config["dcn_backend"],
+                spynet_trainable=all(p.requires_grad for p in model.model.spynet.parameters()),
+            )
+        _atomic_json(run_dir / "model.json", actual)
+        print(actual, flush=True)
         last_path, best_path = primary / "last.pt", primary / "best.pt"
         best_mae, start_epoch, global_step = float("inf"), 0, 0
 
+        peaks = hardware.Peaks(run_dir, device)
+        snapshot_hash = sha256(run_dir / "config_snapshot.json")
+        metric = config["selection_metric"]
+        winners, stop = {}, {}
         if runtime["resume"] and last_path.is_file():
+            meta, _ = selection.verify(primary, metric, snapshot_hash)
+            winners, stop = meta["winners"], meta["early_stopping"]
             state = _load_checkpoint(last_path, torch.device("cpu"))
-            if state.get("experiment_config") not in (None, config):
+            if (
+                state["early_stopping"] != stop
+                or state["config_sha256"] != snapshot_hash
+                or state["epoch"] + 1 != meta["last"]["epoch"]
+            ):
+                raise ValueError("Resume state mismatch")
+            if state.get("experiment_config") != config:
                 raise ValueError(f"Checkpoint configuration differs from {experiment_id}")
             scheduler_state = state.get("scheduler_state_dict")
             if scheduler is not None:
@@ -565,47 +592,54 @@ def run_baseline(
         )
 
         for epoch in range(start_epoch, epochs):
+            if stop.get("stopped"):
+                break
             epoch_started = time.monotonic()
-            model.train()
-            train_losses = []
-            for inputs, target, _ in train_loader:
-                inputs, target = inputs.to(device, non_blocking=True), target.to(device, non_blocking=True)
-                optimizer.zero_grad(set_to_none=True)
-                with _amp_context(device, amp):
-                    predictions = model(inputs)
-                    loss = _loss_baseline(predictions, target, model_name, device)
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Non-finite loss at epoch {epoch + 1}, step {global_step}")
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                _check_grad(model)
-                scaler.step(optimizer)
-                scaler.update()
-                if scheduler is not None:
-                    scheduler.step()
-                global_step += 1
-                train_losses.append(float(loss.detach().item()))
-
-                status_every = int(runtime.get("status_every_steps", 20))
-                if status_every > 0 and global_step % status_every == 0:
-                    _set_status(
-                        status_path,
-                        experiment_id=experiment_id,
-                        name=config["name"],
-                        model=model_name,
-                        state="running",
-                        stage="training",
-                        epoch=epoch + 1,
-                        total_epochs=epochs,
-                        global_step=global_step,
-                        train_loss=float(np.mean(train_losses)),
-                        best_checkpoint=str(best_path),
-                        last_checkpoint=str(last_path),
-                        device=str(device),
-                        error=None,
+            with peaks.measure("training"):
+                model.train()
+                train_losses = []
+                for inputs, target, _ in train_loader:
+                    inputs, target = (
+                        inputs.to(device, non_blocking=True),
+                        target.to(device, non_blocking=True),
                     )
+                    optimizer.zero_grad(set_to_none=True)
+                    with _amp_context(device, amp):
+                        predictions = model(inputs)
+                        loss = _loss_baseline(predictions, target, model_name, device)
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"Non-finite loss at epoch {epoch + 1}, step {global_step}")
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    _check_grad(model)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scheduler is not None:
+                        scheduler.step()
+                    global_step += 1
+                    train_losses.append(float(loss.detach().item()))
 
-            val_metrics = _validate(model, val_loader, device, sequence=sequence)
+                    status_every = int(runtime.get("status_every_steps", 20))
+                    if status_every > 0 and global_step % status_every == 0:
+                        _set_status(
+                            status_path,
+                            experiment_id=experiment_id,
+                            name=config["name"],
+                            model=model_name,
+                            state="running",
+                            stage="training",
+                            epoch=epoch + 1,
+                            total_epochs=epochs,
+                            global_step=global_step,
+                            train_loss=float(np.mean(train_losses)),
+                            best_checkpoint=str(best_path),
+                            last_checkpoint=str(last_path),
+                            device=str(device),
+                            error=None,
+                        )
+
+            with peaks.measure("validation"):
+                val_metrics = validate(model, val_loader, device, paths.training_dataset)
             epoch_seconds = time.monotonic() - epoch_started
             record = {
                 "epoch": epoch + 1,
@@ -613,18 +647,15 @@ def run_baseline(
                 "global_step": global_step,
                 "train_loss": float(np.mean(train_losses)),
                 **val_metrics,
+                "selection_metric": metric,
                 "epoch_seconds": epoch_seconds,
                 "learning_rate": float(optimizer.param_groups[0]["lr"]),
             }
             record["stage"] = "stage1" if model_name == "wbtsn" else "training"
             print(record, flush=True)
-            is_best = val_metrics["val_mae"] < best_mae
-            if is_best:
-                best_mae = val_metrics["val_mae"]
+            best_mae = min(best_mae, record["val_full_mae"])
             payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae, config, scheduler)
-            if is_best:
-                _save_checkpoint(best_path, payload)
-            _save_checkpoint(last_path, payload)
+            selection.save(primary, payload, record, winners, metric, snapshot_hash, stop)
             del payload
             _append_epoch_csv(run_dir / "epochs.csv", record)
             pause_for_test(record["stage"], epoch)
@@ -650,6 +681,7 @@ def run_baseline(
             best_path = run_dir / "stage2" / "best.pt"
             last_path = run_dir / "stage2" / "last.pt"
 
+        final = json.loads((last_path.parent / "selection.json").read_text())
         total_epochs = int(
             config["epochs_stage2"]
             if model_name == "wbtsn"
@@ -662,7 +694,9 @@ def run_baseline(
             model=model_name,
             state="checking",
             stage="complete",
-            epoch=total_epochs,
+            epoch=final["last"]["epoch"],
+            early_stopped=final["early_stopping"]["stopped"],
+            bad_epochs=final["early_stopping"]["bad_epochs"],
             total_epochs=total_epochs,
             global_step=global_step,
             best_val_mae=best_mae,

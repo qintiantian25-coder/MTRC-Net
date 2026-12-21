@@ -8,8 +8,9 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import gpu as hardware
 from .evaluation import evaluate_experiment
-from .runner import prepare, run_experiment, weights
+from .runner import prepare, run_experiment
 from .settings import (
     WORKSPACE_ROOT,
     interpreter,
@@ -48,16 +49,33 @@ def gpu_inventory() -> list[dict[str, int]]:
                 "utilization_percent": utilization,
             }
         )
-    return inventory
+    visible = hardware.devices()
+    return [row for row in inventory if row["index"] in visible]
+
+
+def minimum_memory(config, exp):
+    # Smoke runs measure the real peak on an explicitly chosen GPU before calibration.
+    if config.get("verification_only"):
+        return config["runtime"]["memory_reserve_mib"]
+    model = exp["model"]
+    if model == "trcm":
+        name = exp["variant"]
+    elif model in ("edvr", "basicvsrpp"):
+        name = f"{model}_{exp['variant']}"
+    else:
+        name = model
+    return max(config["runtime"]["memory_reserve_mib"], config["gpu_min_free_mib"][name])
 
 
 def plan_rows(paths, ids=None, datasets=None):
+    config = load_experiment_config()
     for key, exp, bound in jobs(paths, ids, datasets):
         required = [
             bound.dataset_root / f"{split}_{suffix}"
             for split in ("train", "val")
             for suffix in ("blur", "sharp")
         ]
+        required.append(bound.dataset_root / "val_mask")
         if exp["model"] == "trcm":
             required += [
                 bound.stage1_checkpoint,
@@ -67,15 +85,6 @@ def plan_rows(paths, ids=None, datasets=None):
             ]
         if exp.get("spynet_pretrained"):
             required.append(Path(exp["spynet_pretrained"]))
-        if (
-            bound.training_dataset == "block_v1"
-            and exp["model"] != "trcm"
-            and os.getenv("MTRC_IPT_INIT_GENERAL_RUN")
-        ):
-            general = paths.bind("general", os.environ["MTRC_IPT_INIT_GENERAL_RUN"])
-            best, last = weights(general, exp)
-            source = general.run(exp)
-            required.extend([source / "config_snapshot.json", source / "status.json", *best, last])
         requested = targets(bound, exp)
         for target in requested:
             if target == "real_ir":
@@ -94,6 +103,11 @@ def plan_rows(paths, ids=None, datasets=None):
             dataset=bound.training_dataset,
             run=str(bound.run(exp)),
             model=exp["model"],
+            variant=exp.get("variant", "default"),
+            selection="blockv1_trc"
+            if exp["model"] == "trcm"
+            else config["selection"][bound.training_dataset],
+            min_free_mib=minimum_memory(config, exp),
             epochs=exp.get("epochs", exp.get("epochs_stage1", 0)) + exp.get("epochs_stage2", 0),
             targets=requested,
             missing=missing,
@@ -112,8 +126,8 @@ def dry_run(paths, strict=False, ids=None, datasets=None):
     return rows
 
 
-def _choose_free_gpu(active, runtime, requested):
-    pool = gpu_inventory()
+def _choose_free_gpu(active, runtime, requested, minimum=None, pool=None):
+    pool = gpu_inventory() if pool is None else pool
     if requested != "auto":
         index = int(requested.removeprefix("cuda:"))
         pool = [gpu for gpu in pool if gpu["index"] == index]
@@ -123,22 +137,34 @@ def _choose_free_gpu(active, runtime, requested):
         if (
             gpu["index"] not in active
             and gpu["utilization_percent"] < runtime["max_utilization"]
-            and gpu["memory_total_mib"] - gpu["memory_used_mib"] >= runtime["memory_reserve_mib"]
+            and gpu["memory_total_mib"] - gpu["memory_used_mib"] >= (minimum or runtime["memory_reserve_mib"])
         ):
             return gpu["index"]
     return None
 
 
-def run_job(key, paths, gpu, evaluate=False):
-    runtime = load_experiment_config()["runtime"]
+def run_job(key, paths, gpu, evaluate=False, finetune=None):
+    exp = prepare(key, paths, finetune)
+    config = load_experiment_config()
+    runtime = config["runtime"]
     if gpu == "auto":
-        while (gpu_id := _choose_free_gpu(set(), runtime, gpu)) is None:
+        minimum = minimum_memory(config, config["experiments"][key])
+        while (gpu_id := _choose_free_gpu(set(), runtime, gpu, minimum)) is None:
             time.sleep(runtime["poll_seconds"])
         gpu = f"cuda:{gpu_id}"
-    best = run_experiment(key, paths, gpu)
+    elif gpu != "cpu" and not config.get("verification_only"):
+        # A direct run specifies an immediate reservation. launch handles the queue.
+        gpu_id = int(gpu.removeprefix("cuda:"))
+        minimum = minimum_memory(config, config["experiments"][key])
+        if not any(
+            item["index"] == gpu_id and item["memory_total_mib"] - item["memory_used_mib"] >= minimum
+            for item in gpu_inventory()
+        ):
+            raise RuntimeError(f"GPU {gpu_id} unavailable or below {minimum} MiB. Use launch to wait.")
+        gpu = f"cuda:{gpu_id}"
+    best = run_experiment(key, paths, gpu, finetune)
     print(f"Verified best: {best}")
     if evaluate:
-        exp = prepare(key, paths)
         status = paths.run(exp) / "status.json"
         errors, outputs = {}, {}
         _set_status(status, evaluation_oom=False)
@@ -174,10 +200,16 @@ def launch_all(paths, strict=False, ids=None, datasets=None, gpu="auto"):
             if code:
                 failed.append(row["run"])
         while rows and (not runtime["max_parallel_jobs"] or len(active) < runtime["max_parallel_jobs"]):
-            slot = _choose_free_gpu({v[0] for v in active.values()}, runtime, gpu)
-            if slot is None:
+            pool = gpu_inventory()
+            for index, pending in enumerate(rows):
+                slot = _choose_free_gpu(
+                    {v[0] for v in active.values()}, runtime, gpu, pending["min_free_mib"], pool
+                )
+                if slot is not None:
+                    break
+            else:
                 break
-            row = rows.pop(0)
+            row = rows.pop(index)
             root = Path(row["run"])
             root.mkdir(parents=True, exist_ok=True)
             log = (root / "scheduler.log").open("a")
@@ -247,6 +279,16 @@ def monitor(paths, experiment=None, run_id=None):
             if durations
             else None
         )
+        peaks = status.parent / "gpu.json"
+        if peaks.is_file():
+            print(
+                "Peak MiB:",
+                {
+                    k: round(v["peak_allocated_mib"])
+                    for k, v in json.loads(peaks.read_text()).items()
+                    if "peak_allocated_mib" in v
+                },
+            )
         print(
             status.parent.relative_to(root),
             f"ETA_seconds={eta}",

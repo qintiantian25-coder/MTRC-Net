@@ -115,6 +115,8 @@ def evaluate_table_ix(
     motion_manifest: Path,
     method_csvs: dict[str, Path],
     baseline_method: str = "spatial_res",
+    *,
+    adaptation=None,
 ) -> Path:
     if baseline_method != "spatial_res" or baseline_method not in method_csvs:
         raise ValueError(f"Motion aggregation requires baseline method {baseline_method!r}")
@@ -156,8 +158,6 @@ def evaluate_table_ix(
             raise ValueError(f"Motion center IDs or region counts differ: {method}")
         centers = current
     if paths.block_v1_root:
-        if set(groups.values()) != {"low", "medium", "high"}:
-            raise ValueError("Require all three official groups")
         if set(centers) != set(ids(test_manifest(paths, "Q30"))):
             raise ValueError("Motion centers differ from Q30 test manifest")
     for method, values in method_data.items():
@@ -201,6 +201,7 @@ def evaluate_table_ix(
                 )
 
     sources = {method: {"metrics": str(path), "sha256": sha256(path)} for method, path in method_csvs.items()}
+    video_modes = set()
     for method, path in method_csvs.items():
         meta = (
             path.with_name("summary.json")
@@ -224,9 +225,31 @@ def evaluate_table_ix(
             raise ValueError(f"Incomplete or mismatched provenance for {method}: {meta}")
         if provenance["metrics_sha256"] != sources[method]["sha256"] or provenance.get("verification_only"):
             raise ValueError(f"Unverified or test-only metrics: {path}")
+        if method in ("edvr", "basicvsrpp"):
+            mode = provenance.get("adaptation", "unspecified")
+            if mode != "unspecified":
+                expected = {"none": "general", "block_v1_finetune": "block_v1"}.get(mode)
+                if (
+                    provenance["training_dataset"] != expected
+                    or provenance.get("test_dataset") != "block_v1"
+                    or provenance.get("severity") != "Q30"
+                    or not provenance.get("checkpoint_sha256")
+                ):
+                    raise ValueError(f"Invalid Q30 adaptation provenance: {method}")
+            video_modes.add(mode)
         sources[method]["provenance"] = provenance
+    if len(video_modes) != 1 or (adaptation is not None and video_modes != {adaptation}):
+        raise ValueError("Mixed or unverified video adaptation protocols")
+    for row in rows:
+        evidence = sources[row["method"]]["provenance"]
+        row.update(
+            training_dataset=evidence["training_dataset"],
+            adaptation=evidence.get("adaptation", "unspecified"),
+            checkpoint_sha256=evidence.get("checkpoint_sha256", ""),
+        )
     sources["motion"] = {
         "manifest": str(motion_manifest),
+        "observed_groups": group_names,
         "sha256": sha256(motion_manifest),
     }
     output = paths.results_root / "tables" / paths.run_id / digest(sources)[:16] / "Table_IX.csv"
@@ -262,20 +285,37 @@ def _write_table(output, rows):
     output.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def generate_tables(paths):
+def generate_tables(paths, adaptation="none"):
     """Immutable report per selection of measured summaries. Missing cells stay empty."""
     config = load_experiment_config()
     protocols = load_toml(TABLE_MATRIX_CONFIG)["protocols"]
     verification = config.get("verification_only", False)
-    selected, comparable, sources, motion = {}, {}, {}, {}
+    if adaptation not in ("none", "block_v1_finetune"):
+        raise ValueError("Unknown adaptation")
+    selected, comparable, sources, motion, checkpoints_by_model = {}, {}, {}, {}, {}
     for file in sorted((paths.results_root / "evaluation").rglob("summary.json")):
         item = json.loads(file.read_text())
         if item.get("run_id") != paths.run_id or item.get("verification_only") != verification:
             continue
         key, target = item["experiment_id"], item["severity"]
         exp = config["experiments"][key]
+        if item.get("adaptation") != adaptation:
+            continue
         if item["variant"] != exp.get("variant", "default"):
             continue
+        expected_dataset = "block_v1" if target in SEVERITIES else target
+        expected_train = exp["training_dataset"] if adaptation == "none" else "block_v1"
+        if (
+            item["training_dataset"] != expected_train
+            or item["test_dataset"] != expected_dataset
+            or item["model"] != exp["model"]
+            or (exp["model"] == "trcm" and (target != "Q30" or adaptation != "none"))
+            or (adaptation != "none" and target not in SEVERITIES)
+        ):
+            raise ValueError(f"Invalid training/test or adaptation provenance: {file}")
+        identity = (item["checkpoint_sha256"], item["checkpoint"], item["selection"])
+        if checkpoints_by_model.setdefault(key, identity) != identity:
+            raise ValueError(f"Different checkpoints across test targets: {key}")
         for category, value in [
             (item["test_dataset"], item["ids_sha256"]),
             ((item["test_dataset"], target), item["manifest_sha256"]),
@@ -291,12 +331,39 @@ def generate_tables(paths):
             raise ValueError(f"Metrics changed: {file}")
         if (key, target) in selected:
             raise ValueError(f"Ambiguous results for {key}/{target}. Use a distinct run ID")
+        if item["model"] != "trcm":
+            metric = config["selection"][item["training_dataset"]]
+            if not item.get("selection") or any(
+                info["metric"] != metric for info in item["selection"].values()
+            ):
+                raise ValueError(f"Selection strategy differs from current configuration: {file}")
         selected[key, target] = item
-        sources[f"{key}/{target}"] = {"summary": str(file), "sha256": sha256(file)}
+        sources[f"{key}/{target}"] = {
+            "summary": str(file),
+            **{
+                field: item[field]
+                for field in (
+                    "training_dataset",
+                    "test_dataset",
+                    "adaptation",
+                    "variant",
+                    "severity",
+                    "run_id",
+                    "checkpoint_sha256",
+                )
+            },
+            "sha256": sha256(file),
+            "selection": item["selection"],
+            "training_revision": item["training_revision"],
+            "inference_revision": item["inference_revision"],
+            "evaluation_revision": item["evaluation_revision"],
+        }
         if target == "Q30" and item["model"] in ("edvr", "basicvsrpp"):
             motion[item["model"]] = Path(item["metrics"])
-    folder = paths.results_root / "tables" / paths.run_id / digest(sources)[:16]
-    report = dict(sources=sources, verification_only=verification, incomplete=[], generated=[])
+    folder = paths.results_root / "tables" / paths.run_id / adaptation / digest(sources)[:16]
+    report = dict(
+        adaptation=adaptation, sources=sources, verification_only=verification, incomplete=[], generated=[]
+    )
     fields = dict(
         I=[
             "psnr",
@@ -314,6 +381,8 @@ def generate_tables(paths):
         VIII=protocols["real_infrared_metrics"],
     )
     for number, columns in fields.items():
+        if adaptation != "none" and number not in ("II", "IV"):
+            continue
         records = []
         for key, exp in config["experiments"].items():
             if (exp["model"] == "trcm") != (number == "V"):
@@ -335,6 +404,9 @@ def generate_tables(paths):
                 raise ValueError("Different checkpoints across severities")
             if checkpoints:
                 record["checkpoint"] = next(iter(checkpoints))
+                record["checkpoint_sha256"] = checkpoints_by_model[key][0]
+                record["adaptation"] = adaptation
+                record["training_dataset"] = exp["training_dataset"] if adaptation == "none" else "block_v1"
                 records.append(record)
         if records:
             out = folder / f"Table_{number}.csv"
@@ -347,7 +419,7 @@ def generate_tables(paths):
         for model in ("spatial_res", "mtrc_net", "learned_direct"):
             motion[model] = paths.motion_reference_root / f"{model}.csv"
     if paths.motion_manifest and len(motion) == 5 and all(file.exists() for file in motion.values()):
-        ix = evaluate_table_ix(paths, paths.motion_manifest, motion)
+        ix = evaluate_table_ix(paths, paths.motion_manifest, motion, adaptation=adaptation)
         report["generated"].append(str(ix))
     else:
         report["incomplete"].append("Table_IX: Q30 method CSVs or motion manifest missing")

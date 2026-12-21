@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -95,13 +96,47 @@ def load_paths(profile: str | None = None) -> Paths:
     )
 
 
-def load_experiment_config() -> dict[str, Any]:
-    config = load_toml(Path(os.getenv("MTRC_IPT_CONFIG", EXPERIMENTS_CONFIG)))
+SELECTION_METRICS = ("val_full_mae", "val_full_psnr", "val_blind_psnr")
+
+
+def load_experiment_config(env=None) -> dict[str, Any]:
+    env = os.environ if env is None else env
+    config = load_toml(Path(env.get("MTRC_IPT_CONFIG", EXPERIMENTS_CONFIG)))
+    mode = config.get("verification_mode")
+    if mode and (not config.get("verification_only") or mode not in ("quick", "production-smoke")):
+        raise ValueError("Invalid verification mode")
+    if mode:
+        config["runtime"]["poll_seconds"] = 1
+        if mode == "quick":
+            config["runtime"]["workers"] = 0
+    for dataset in ("general", "block_v1"):
+        if config["selection"][dataset] not in SELECTION_METRICS:
+            raise ValueError(f"Invalid validation metric for {dataset}")
+    for value in config["gpu_min_free_mib"].values():
+        if not isinstance(value, int) or value < 1:
+            raise ValueError("Invalid GPU threshold")
     if config["frame_count"] != 5:
         raise ValueError("IPT requires five frames")
-    if config["runtime"]["real_training_dataset"] not in ("general", "block_v1"):
-        raise ValueError("Unknown real_training_dataset")
+    stop = config["early_stopping"]
+    if (
+        type(stop["patience"]) is not int
+        or stop["patience"] < 1
+        or not math.isfinite(stop["min_delta"])
+        or stop["min_delta"] < 0
+    ):
+        raise ValueError("Invalid early stopping parameters")
     for entry in config["experiments"].values():
+        trcm = entry["model"] == "trcm"
+        if entry["training_dataset"] != ("block_v1" if trcm else "general"):
+            raise ValueError("Phase one only trains external models on General and Stage-3 on Block-v1")
+        if not trcm:
+            entry["early_stopping"] = stop.copy()
+            if any(
+                value > (60 if key == "epochs_stage2" else 100)
+                for key, value in entry.items()
+                if key.startswith("epochs")
+            ):
+                raise ValueError("Phase one exceeds the external model epoch limit")
         if entry["model"] == "trcm" and entry["variant"] not in (
             "point_sampling",
             "without_explicit_differences",
@@ -116,19 +151,30 @@ def load_experiment_config() -> dict[str, Any]:
             ):
                 raise ValueError("Stage-3 budget differs from stage3.cfg")
         if entry["model"] in ("edvr", "basicvsrpp"):
-            capacity = os.getenv("MTRC_IPT_CAPACITY", entry["variant"])
+            capacity = env.get("MTRC_IPT_CAPACITY", entry.get("variant", "standard"))
             if capacity not in ("light", "standard"):
                 raise ValueError(capacity)
             entry["variant"] = capacity
-            if capacity == "standard":
-                entry.update(config["standard"][entry["model"]])
+            entry.update(config[capacity][entry["model"]])
         if entry["model"] == "basicvsrpp":
             if entry["patch_size"] < 256:
                 raise ValueError("BasicVSR++ requires patch_size >= 256")
-            entry["spynet_pretrained"] = os.getenv("MTRC_IPT_SPYNET", entry.get("spynet_pretrained", ""))
+            source = env.get("MTRC_IPT_SPYNET", entry["spynet_pretrained"])
+            if not source:
+                raise ValueError("Empty SPyNet path. Use 'random' explicitly for random initialization")
+            entry["spynet_pretrained"] = (
+                None if source == "random" else str(Path(source).expanduser().absolute())
+            )
         for key, value in entry.items():
             if key.startswith(("epochs", "batch_size", "learning_rate", "patch_size")) and value <= 0:
                 raise ValueError(f"Invalid {key}: {value}")
+            if mode and key.startswith("epochs"):
+                entry[key] = 2
+            if mode == "quick":
+                if key.startswith("batch_size"):
+                    entry[key] = config.get("stage3_subset", 1)
+                if key == "patch_size" and entry["model"] != "basicvsrpp" and not config.get("stage3_subset"):
+                    entry[key] = 64
     return config
 
 
@@ -150,19 +196,17 @@ def jobs(paths, ids=None, datasets=None):
             if ids:
                 raise ValueError(f"Disabled experiment: {key}")
             continue
-        for dataset in dict.fromkeys(datasets or ("general", "block_v1")):
-            if dataset == "general" and exp["model"] == "trcm":
-                continue
+        dataset = exp["training_dataset"]
+        if not datasets or dataset in datasets:
             yield key, exp, paths.bind(dataset, paths.run_id)
 
 
 def targets(paths, exp):
     if exp["model"] == "trcm":
         return ["Q30"]
-    result = ["general"] if paths.training_dataset == "general" else ["Q06", "Q12", "Q18", "Q30"]
-    if (
-        paths.real_ir_root
-        and paths.training_dataset == load_experiment_config()["runtime"]["real_training_dataset"]
-    ):
-        result.append("real_ir")
+    result = ["Q06", "Q12", "Q18", "Q30"]
+    if paths.training_dataset == "general":
+        result.insert(0, "general")
+        if paths.real_ir_root and paths.real_evaluator and paths.real_evaluator.is_file():
+            result.append("real_ir")
     return result
