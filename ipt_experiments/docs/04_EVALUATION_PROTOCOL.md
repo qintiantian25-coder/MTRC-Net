@@ -18,7 +18,15 @@
 |val_full_psnr|越高越好|best_val_full_psnr.pt|
 |val_blind_psnr|越高越好，两套数据默认|best_val_blind_psnr.pt|
 
-每阶段独立保存，平局保留首次。外部方法以预设指标严格改善为准，min_delta=0，连续 15 次验证未改善即结束当前阶段。last.pt 与 selection.json 同步持久化参考值、对应轮次、未改善轮数和停止标志。早停后按实际轮数核验完整性，WBTSN Stage I 接续 Stage II，末阶段自动进入评价。last.pt 用于恢复。best.pt 始终与配置指定的最佳文件字节一致，支持硬链接的文件系统共享同一份内容。selection.json 保存每种指标的一基轮次、分数、文件、SHA256、快照摘要与正式选择。WBTSN Stage II 冻结依据同一策略加载的 Stage I，记录并复核其 SHA256。Exp05/06 继续取最低验证 L_TRC。测试集从不参与选优。
+每阶段分别按三个指标的真实最优值保存，平局保留首次。即使盲元 PSNR 只提升 0.005 dB，也要更新创造新高的 best_val_blind_psnr.pt。last.pt 用于恢复。best.pt 始终与配置指定的最佳文件字节一致，支持硬链接的文件系统共享同一份内容。selection.json 保存每种指标的一基轮次、分数、文件、SHA256、快照摘要与正式选择。WBTSN Stage II 冻结依据同一策略加载的 Stage I，记录并复核其 SHA256。Exp05/06 继续取最低验证 L_TRC。测试集从不参与选优。
+
+### 外部阶段早停与完成条件
+
+- 默认监控 `val_blind_psnr`，单位 dB，`mode=max`、`min_delta=0.01`、`patience=15`。从第 1 轮建立参考值，初始计数为 0。仅当当前值相对参考值的累计提升严格超过 0.01 dB 时才更新参考值并清零。等于阈值、小幅提升、持平或下降均继续计数。最佳文件的比较不使用该阈值。
+- BPCNet、WBTSN Stage I、EDVR 和 BasicVSR++ 最低 40 轮，最多 100 轮。WBTSN Stage II 独立计数，最低 20 轮，最多 60 轮。若未达上限，只有 `current_epoch >= min_epochs` 且 `bad_epochs >= patience` 同时成立才以 `early_stopping` 结束。最低轮数前积累的计数保留。全程持平时，第 40 轮计数为 39，Stage II 第 20 轮计数为 19。
+- 达到上限时优先记录预算耗尽。若最后 5 轮内有一次超过阈值的参考值更新，记为 `potentially_not_converged`，否则为 `max_epochs_reached`。首轮建立基准不计为提升。两类均已完成，不追加轮次。窗口由 `recent_epochs` 指定。
+- 各阶段 last.pt 与 selection.json 中的 early_stopping 保存 reference、reference_epoch、bad_epochs、min_epochs、max_epochs、min_delta、patience、stopped、stop_reason、actual_epochs、best_epoch 和 best_value。stopped 仅表示提前停止，best_epoch 对应监控指标实际最优轮次。恢复核对策略、计数、最佳记录及哈希。WBTSN Stage I 通过完成检查后才进入 Stage II，最后阶段完成后按原调度自动评价。
+- 独立软件短测可用更小的显式预算，有效最低轮数不超过该预算。正式配置和两项固定 10 轮的消融不受影响。
 
 训练快照包含 Git HEAD、四个子模块实际提交、关键源码摘要、train/val 的逐文件 SHA256 清单摘要、初始化来源与摘要、变体及选优设置。相同 run_id 的续训需匹配。推理由 inference.json 记录实际版本，summary.json 的 training_revision、inference_revision、evaluation_revision 分别对应训练、生成预测、计算指标。复用已有预测时保留原生成版本。report.json 同步保留这些来源与选优记录。
 

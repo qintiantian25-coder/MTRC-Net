@@ -191,8 +191,8 @@ def require_complete(paths, exp):
     if exp["model"] != "trcm":
         reports, hashes = selection.report(paths.run(exp), exp)
         for stage, info in reports.items():
-            expected_epochs = exp["epochs"] if stage == "training" else exp[f"epochs_{stage}"]
-            if not selection.finished(info, expected_epochs, exp.get("early_stopping")):
+            policy = selection.stage_policy(exp, stage)
+            if not selection.finished(info, policy["max_epochs"], policy):
                 raise RuntimeError(f"Incomplete training: {stage}")
     if exp["model"] == "wbtsn":
         stage1_last = files[0].with_name("last.pt")

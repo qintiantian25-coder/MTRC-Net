@@ -4,14 +4,16 @@
 
 |ID / CLI 名称|训练、初始化|训练预算|验证与最佳来源|正式评价|
 |---|---|---|---|---|
-|Exp01 exp01_bpcnet|General 从头，灰度单帧|最多 100 轮，batch 2，256，Adam 3e-5|同一训练根 val，最高盲元 PSNR，best.pt|General I，Block 四档 II、Q30 IV，可选 VIII|
-|Exp02 exp02_wbtsn|General Stage I 从头，Stage II 冻结该次 stage1/best.pt|最多 100+60 轮，batch 2/2，256，3e-5，G/D 均 2e-4|同根 val，逐阶段最高盲元 PSNR，推理取 stage1/best.pt + stage2/best.pt|同 Exp01|
-|Exp03 exp03_edvr|standard 64 通道、8 变形组，5 帧同分辨率，General 从头|最多 100 轮，batch 1，128，Adam 1e-4，中心 L1|同根 val 的完整时窗，最高盲元 PSNR，best.pt|同 Exp01，另加 Q30 IX|
-|Exp04 exp04_basicvsrpp|standard 64 通道、每分支 7 块，官方预训练 SPyNet，其余参数在 General 从头训练|最多 100 轮，batch 1，256，Adam 1e-4，中心 L1|同 Exp03|同 Exp03|
+|Exp01 exp01_bpcnet|General 从头，灰度单帧|40–100 轮，batch 2，256，Adam 3e-5|同一训练根 val，最高盲元 PSNR，best.pt|General I，Block 四档 II、Q30 IV，可选 VIII|
+|Exp02 exp02_wbtsn|General Stage I 从头，Stage II 冻结该次 stage1/best.pt|Stage I 40–100 轮，Stage II 20–60 轮，batch 2/2，256，3e-5，G/D 均 2e-4|同根 val，逐阶段最高盲元 PSNR，推理取 stage1/best.pt + stage2/best.pt|同 Exp01|
+|Exp03 exp03_edvr|standard 64 通道、8 变形组，5 帧同分辨率，General 从头|40–100 轮，batch 1，128，Adam 1e-4，中心 L1|同根 val 的完整时窗，最高盲元 PSNR，best.pt|同 Exp01，另加 Q30 IX|
+|Exp04 exp04_basicvsrpp|standard 64 通道、每分支 7 块，官方预训练 SPyNet，其余参数在 General 从头训练|40–100 轮，batch 1，256，Adam 1e-4，中心 L1|同 Exp03|同 Exp03|
 |Exp05 exp05_trcm_point_sampling|仅 Block-v1，Stage I + stage3_init，中心点|10 轮，batch 4，224，5e-5|Block-v1 val，最低 L_TRC，model_stage2/model_best_blockv1_trc.pt|Q30 V|
 |Exp06 exp06_trcm_without_explicit_differences|同 Exp05，保留 36 个邻域值，去掉差分|同 Exp05|同 Exp05|Q30 V|
 
-正式视频默认 standard。调试可显式选 `MTRC_IPT_CAPACITY=light`，结果和权重分别进入各自的 variant 目录。调试时可用 `MTRC_IPT_SPYNET=random`，需另取 run_id。所有外部阶段按选优指标独立早停。连续 15 轮无严格改善即停，min_delta=0。Stage I 达到上限或早停后进入 Stage II。Exp05/06 固定 10 轮。
+正式视频默认 standard。调试可显式选 `MTRC_IPT_CAPACITY=light`，结果和权重分别进入各自的 variant 目录。调试时可用 `MTRC_IPT_SPYNET=random`，需另取 run_id。
+
+外部阶段独立监控 `val_blind_psnr`（dB，max），`patience=15`，`min_delta=0.01`。从第 1 轮记录参考值，累计提升严格超过 0.01 dB 才重置计数。到达最低轮数时，若此前已连续 15 轮或以上未重置，可立即早停。所有严格提升均参与最佳权重保存。WBTSN Stage I 达到上限或早停后进入 Stage II，计数重新开始。Exp05/06 固定 10 轮，不启用早停。
 
 Exp01–04 使用同根 val，每序列两端各排除两帧，公开数据每套均有 316 个有效验证中心。单帧模型只输入中心，视频输入对应五帧。训练仍允许单帧模型使用全部配对。General 和 Block-v1 的 `[selection]` 均默认 `val_blind_psnr`，后者汇总所有盲元 SSE 与计数。另存全图 MAE、全图 PSNR 最佳，详见 [选优与来源](04_EVALUATION_PROTOCOL.md)。
 

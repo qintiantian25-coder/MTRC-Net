@@ -119,8 +119,9 @@ def load_experiment_config(env=None) -> dict[str, Any]:
         raise ValueError("IPT requires five frames")
     stop = config["early_stopping"]
     if (
-        type(stop["patience"]) is not int
-        or stop["patience"] < 1
+        stop["monitor"] not in SELECTION_METRICS
+        or stop["mode"] != ("min" if stop["monitor"] == "val_full_mae" else "max")
+        or any(type(stop[k]) is not int or stop[k] < 1 for k in ("patience", "recent_epochs"))
         or not math.isfinite(stop["min_delta"])
         or stop["min_delta"] < 0
     ):
@@ -131,12 +132,13 @@ def load_experiment_config(env=None) -> dict[str, Any]:
             raise ValueError("Phase one only trains external models on General and Stage-3 on Block-v1")
         if not trcm:
             entry["early_stopping"] = stop.copy()
-            if any(
-                value > (60 if key == "epochs_stage2" else 100)
-                for key, value in entry.items()
-                if key.startswith("epochs")
-            ):
-                raise ValueError("Phase one exceeds the external model epoch limit")
+            for suffix in ("_stage1", "_stage2") if entry["model"] == "wbtsn" else ("",):
+                minimum, maximum = entry["min_epochs" + suffix], entry["epochs" + suffix]
+                floor, cap = (20, 60) if suffix == "_stage2" else (40, 100)
+                if type(minimum) is not int or minimum < 1 or type(maximum) is not int or maximum > cap:
+                    raise ValueError("Invalid external model epoch limits")
+                if not config.get("verification_only") and not floor <= minimum <= maximum:
+                    raise ValueError("Invalid minimum epochs for phase one")
         if entry["model"] == "trcm" and entry["variant"] not in (
             "point_sampling",
             "without_explicit_differences",

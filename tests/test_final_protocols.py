@@ -145,7 +145,12 @@ def test_validation_matches_formal_scoring(tmp_path, isolated, dataset):
 
 @pytest.mark.parametrize("metric", list(selection.NAMES))
 def test_winners_and_wbtsn_binding(isolated, metric):
-    exp = dict(model="wbtsn", selection_metric=metric, epochs_stage1=3, epochs_stage2=3)
+    exp = dict(
+        load_experiment_config()["experiments"]["exp02_wbtsn"],
+        selection_metric=metric,
+        epochs_stage1=3,
+        epochs_stage2=3,
+    )
     root = isolated.run(exp)
     root.mkdir(parents=True)
     snapshot = root / "config_snapshot.json"
@@ -155,7 +160,7 @@ def test_winners_and_wbtsn_binding(isolated, metric):
     def publish(stage, hash1=None):
         folder = root / stage
         folder.mkdir(exist_ok=True)
-        wins = {}
+        wins, stop = {}, {}
         for epoch in range(3):
             state = dict(
                 epoch=epoch,
@@ -167,10 +172,14 @@ def test_winners_and_wbtsn_binding(isolated, metric):
                 stage1_sha256=hash1,
             )
             record = dict(
-                val_full_mae=epoch + 1, val_full_psnr=[10, 15, 14][epoch], val_blind_psnr=11 + epoch
+                stage=stage,
+                val_full_mae=epoch + 1,
+                val_full_psnr=[10, 15, 14][epoch],
+                val_blind_psnr=11 + epoch,
             )
-            selection.save(folder, state, record, wins, metric, sha256(snapshot))
+            selection.save(folder, state, record, wins, metric, sha256(snapshot), stop)
         assert [wins[k]["epoch"] for k in selection.NAMES] == [1, 2, 3]
+        assert stop["monitor"] == "val_blind_psnr" and stop["best_epoch"] == 3
         assert sha256(folder / "best.pt") == wins[metric]["sha256"]
         assert torch.load(folder / "best.pt", weights_only=True)["epoch"] + 1 == wins[metric]["epoch"]
         return wins[metric]["sha256"]
@@ -211,6 +220,8 @@ def test_fixture_inherits_actual_settings(isolated, monkeypatch, tmp_path, mode)
     basic = cfg["experiments"]["exp04_basicvsrpp"]
     assert (basic["num_features"], basic["num_blocks"], basic["dcn_backend"]) == (64, 7, "mmcv")
     assert basic["spynet_pretrained"] == str(tmp_path / "official.pth")
+    assert selection.stage_policy(basic)["min_epochs"] == basic["epochs"] == 2
+    assert load_experiment_config({})["experiments"]["exp04_basicvsrpp"]["min_epochs"] == 40
     assert cfg["runtime"]["workers"] == (5 if mode == "production-smoke" else 0)
     monkeypatch.delenv("MTRC_IPT_INIT_GENERAL_RUN")
     for key, value in env.items():
@@ -304,6 +315,11 @@ def test_prediction_and_table_revision_chain(isolated, monkeypatch, tmp_path):
     from ipt_experiments.tables import generate_tables
 
     verify_pipeline.synthetic(tmp_path)
+    cfg = tmp_path / "test.toml"
+    cfg.write_text(
+        "verification_only = true\n" + EXPERIMENTS_CONFIG.read_text().replace("epochs = 100", "epochs = 1", 1)
+    )
+    monkeypatch.setenv("MTRC_IPT_CONFIG", str(cfg))
     paths = isolated.bind("general", "trace")
     key = "exp01_bpcnet"
     exp = runner.prepare(key, paths)
@@ -318,7 +334,7 @@ def test_prediction_and_table_revision_chain(isolated, monkeypatch, tmp_path):
                 experiment_id=key,
                 training_dataset="general",
                 run_id="trace",
-                verification_only=False,
+                verification_only=True,
                 training_revision={"head": "train"},
             )
         )
@@ -337,6 +353,7 @@ def test_prediction_and_table_revision_chain(isolated, monkeypatch, tmp_path):
         {},
         exp["selection_metric"],
         sha256(snapshot),
+        {},
     )
     hashes = runner.require_complete(paths, exp)
     (root / "status.json").write_text(json.dumps(dict(state="completed", sha256=hashes)))
@@ -386,20 +403,140 @@ def test_six_jobs_no_implicit_finetuning(isolated, monkeypatch):
             scheduler.run_job(key, isolated, "cpu")
     for row in rows[-2:]:
         assert row["targets"] == ["Q30"]
-        assert "early_stopping" not in runner.prepare(row["id"], isolated)
+        exp = runner.prepare(row["id"], isolated)
+        assert exp["epochs"] == 10 and "early_stopping" not in exp and "min_epochs" not in exp
     config = load_experiment_config()
-    assert config["early_stopping"] == dict(patience=15, min_delta=0)
+    assert config["early_stopping"] == dict(
+        monitor="val_blind_psnr", mode="max", patience=15, min_delta=0.01, recent_epochs=5
+    )
     assert config["experiments"]["exp02_wbtsn"]["epochs_stage2"] == 60
+
+
+@pytest.mark.parametrize(
+    "key,stage,minimum,maximum",
+    [
+        ("exp01_bpcnet", "training", 40, 100),
+        ("exp02_wbtsn", "stage1", 40, 100),
+        ("exp02_wbtsn", "stage2", 20, 60),
+        ("exp03_edvr", "training", 40, 100),
+        ("exp04_basicvsrpp", "training", 40, 100),
+    ],
+)
+def test_first_eligible_stop_on_plateau(key, stage, minimum, maximum):
+    exp = load_experiment_config()["experiments"][key]
+    policy = selection.stage_policy(exp, stage)
+    assert (policy["min_epochs"], policy["max_epochs"]) == (minimum, maximum)
+    stop = {}
+    for epoch in range(1, minimum + 1):
+        selection.advance(stop, policy, "val_blind_psnr", 30.0, epoch)
+        assert stop["bad_epochs"] == epoch - 1
+        assert stop["stopped"] == (epoch == minimum)
+        assert stop["stop_reason"] == ("early_stopping" if epoch == minimum else None)
+    assert stop["reference_epoch"] == stop["best_epoch"] == 1
 
 
 @pytest.mark.parametrize("metric,sign", [("val_blind_psnr", 1), ("val_full_psnr", 1), ("val_full_mae", -1)])
 def test_early_stopping_reset_and_ties(metric, sign):
+    policy = dict(
+        load_experiment_config()["early_stopping"],
+        monitor=metric,
+        mode="max" if sign == 1 else "min",
+        min_epochs=40,
+        max_epochs=100,
+    )
     stop = {}
-    config = load_experiment_config()["early_stopping"]
-    for epoch in range(1, 32):
-        selection.advance(stop, config, metric, 5 + sign * (epoch >= 16), epoch)
-        assert stop["stopped"] == (epoch == 31)
-        assert stop["bad_epochs"] == (epoch - 1 if epoch < 16 else epoch - 16)
+    for epoch in range(1, 46):
+        selection.advance(stop, policy, metric, 5 + sign * (epoch >= 30), epoch)
+        assert stop["stopped"] == (epoch == 45)
+        assert stop["bad_epochs"] == (epoch - 1 if epoch < 30 else epoch - 30)
+
+
+def test_small_gains_and_exact_threshold_keep_winners_and_patience(tmp_path):
+    exp = load_experiment_config()["experiments"]["exp01_bpcnet"]
+    policy = selection.stage_policy(exp)
+    metric = "val_blind_psnr"
+    wins, stop = {}, {}
+    for epoch, score in enumerate([32.01, 32.015, 32.02, 32.0201, 32.021], 1):
+        state = dict(epoch=epoch - 1, experiment_config=exp)
+        record = dict(val_full_mae=epoch, val_full_psnr=20 - epoch, val_blind_psnr=score)
+        selection.save(tmp_path, state, record, wins, metric, "cfg", stop)
+        assert stop["reference_epoch"] == (1 if epoch < 4 else 4)
+        assert stop["bad_epochs"] == (epoch - 1 if epoch < 4 else epoch - 4)
+        assert stop["best_epoch"] == wins[metric]["epoch"] == epoch
+        assert wins["val_full_mae"]["epoch"] == wins["val_full_psnr"]["epoch"] == 1
+        assert (
+            sha256(tmp_path / "best_val_blind_psnr.pt")
+            == sha256(tmp_path / "best.pt")
+            == wins[metric]["sha256"]
+        )
+        assert torch.load(tmp_path / "best.pt", weights_only=True)["validation"][metric] == score
+    meta, _ = selection.verify(tmp_path, metric, "cfg", policy)
+    assert (
+        meta["early_stopping"]
+        == torch.load(tmp_path / "last.pt", weights_only=True)["early_stopping"]
+        == stop
+    )
+    assert not selection.finished(meta, 100, policy)
+    for field, value in dict(
+        min_epochs=16,
+        min_delta=0,
+        patience=2,
+        bad_epochs=15,
+        actual_epochs=40,
+        best_epoch=4,
+        stopped=True,
+        stop_reason="early_stopping",
+        reference_epoch=2,
+        reference=31.0,
+    ).items():
+        wrong = dict(meta, early_stopping=dict(stop, **{field: value}))
+        (tmp_path / "selection.json").write_text(json.dumps(wrong))
+        assert not selection.finished(wrong, 100, policy)
+        with pytest.raises(ValueError, match="early stopping"):
+            selection.verify(tmp_path, metric, "cfg", policy)
+
+
+@pytest.mark.parametrize(
+    "last_gain,reason",
+    [
+        (85, "max_epochs_reached"),
+        (95, "max_epochs_reached"),
+        (96, "potentially_not_converged"),
+        (100, "potentially_not_converged"),
+    ],
+)
+def test_budget_cap_no_automatic_extension(last_gain, reason):
+    policy = selection.stage_policy(load_experiment_config()["experiments"]["exp03_edvr"])
+    metric = policy["monitor"]
+    stop = {}
+    score = 20.0
+    for epoch in range(1, 101):
+        if (epoch <= 85 and epoch % 10 == 5) or epoch == last_gain:
+            score += 0.02
+        selection.advance(stop, policy, metric, score, epoch)
+        assert not stop["stopped"]
+    assert stop["actual_epochs"] == 100 and stop["stop_reason"] == reason
+    meta = dict(
+        last=dict(epoch=100), early_stopping=stop, winners={metric: dict(epoch=last_gain, value=score)}
+    )
+    assert selection.finished(meta, 100, policy)
+    with pytest.raises(ValueError, match="epoch"):
+        selection.advance(stop, policy, metric, score + 1, 101)
+
+
+def test_verification_budget_is_local_to_test_config(tmp_path):
+    path = tmp_path / "short.toml"
+    short = EXPERIMENTS_CONFIG.read_text().replace("epochs = 100", "epochs = 3", 1)
+    path.write_text(short)
+    env = {"MTRC_IPT_CONFIG": str(path)}
+    with pytest.raises(ValueError, match="minimum epochs"):
+        load_experiment_config(env)
+    path.write_text("verification_only = true\n" + short)
+    exp = load_experiment_config(env)["experiments"]["exp01_bpcnet"]
+    policy = selection.stage_policy(exp)
+    assert policy["min_epochs"] == policy["max_epochs"] == 3
+    formal = load_experiment_config({})["experiments"]["exp01_bpcnet"]
+    assert (formal["min_epochs"], formal["epochs"]) == (40, 100)
 
 
 @pytest.mark.parametrize("key", ["exp01_bpcnet", "exp02_wbtsn"])
@@ -462,7 +599,7 @@ def test_resume_early_stop_and_automatic_cross_dataset_tables(isolated, monkeypa
         assert json.loads((root / stage / "selection.json").read_text())["early_stopping"]["bad_epochs"] == 7
     if two_stage:
         first = json.loads((root / "stage1/selection.json").read_text())
-        assert first["early_stopping"]["stopped"] and first["last"]["epoch"] == 16
+        assert first["early_stopping"]["stopped"] and first["last"]["epoch"] == 40
         assert (
             json.loads((root / "stage2_model.json").read_text())["stage1_sha256"]
             == first["selected"]["sha256"]
@@ -474,10 +611,19 @@ def test_resume_early_stop_and_automatic_cross_dataset_tables(isolated, monkeypa
     assert status["state"] == status["evaluation_state"] == "completed"
     assert (
         status["early_stopped"]
-        and status["epoch"] == 16
+        and status["epoch"] == (20 if two_stage else 40)
         and status["total_epochs"] == (60 if two_stage else 100)
     )
-    assert status["bad_epochs"] == 15
+    assert status["bad_epochs"] == status["epoch"] - 1
+    assert status["actual_epochs"] == status["min_epochs"] == status["epoch"]
+    assert status["stop_reason"] == "early_stopping" and status["best_epoch"] == 1
+    for stage in ("stage1", "stage2") if two_stage else ("",):
+        saved = json.loads((root / stage / "selection.json").read_text())["early_stopping"]
+        expected_epochs = 20 if stage == "stage2" else 40
+        assert saved["actual_epochs"] == expected_epochs and saved["bad_epochs"] == expected_epochs - 1
+        assert saved["reference_epoch"] == saved["best_epoch"] == 1
+        assert saved["min_delta"] == 0.01 and saved["patience"] == 15
+        assert saved["stop_reason"] == "early_stopping"
     results = {k: json.loads(Path(v).read_text()) for k, v in status["evaluations"].items()}
     assert set(results) == {"general", "Q06", "Q12", "Q18", "Q30"}
     best = root / ("stage2" if two_stage else "") / "best.pt"

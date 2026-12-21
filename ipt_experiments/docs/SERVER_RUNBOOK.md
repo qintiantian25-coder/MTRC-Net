@@ -103,7 +103,7 @@ ipt_cli dry-run --strict --run-id "$RUN"
 下列可选方案必须在预检前选定，同一 run_id 的恢复、推理和汇总保持相同设置。更改默认参数时复制 TOML 到结果根下的独立文件，通过 `export MTRC_IPT_CONFIG="$L/experiments.toml"` 指定。保留原件。不要将 verification_only 用作正式配置。
 
 - 未设置容量时默认为 standard，EDVR 64 通道、8 变形组，BasicVSR++ 64 通道、每分支 7 块。SPyNet 默认使用上面的缓存文件，从第一步按 1e-4 联合训练。缺失、摘要错误或参数不匹配立即报错。调试才使用 `MTRC_IPT_CAPACITY=light` 或 `MTRC_IPT_SPYNET=random`，另取 run_id。
-- 默认计划应有 General 的 4 个外部模型和 Block-v1 的 2 个消融。上限依次为 100、100+60、100、100、10、10，共 480 轮。外部每阶段以 `[selection].general` 指定的验证指标独立选优，默认最高 val_blind_psnr。连续 15 轮不改善即停，min_delta=0，平局不重置。消融保持正式预算和最低 L_TRC。第一阶段不执行外部模型的 Block-v1 训练。
+- 默认计划应有 General 的 4 个外部模型和 Block-v1 的 2 个消融。上限依次为 100、100+60、100、100、10、10，共 480 轮。外部每阶段以 `[selection].general` 独立选优，默认取最高 val_blind_psnr，所有严格新高均保存。早停监控 val_blind_psnr（dB，max），min_delta=0.01，patience=15。自第 1 轮计数，累计提升严格超过 0.01 dB 才更新参考并重置计数。达到 40 轮（WBTSN Stage II 为 20 轮）且连续至少 15 轮未重置时立即早停。消融保持正式预算和最低 L_TRC。第一阶段不执行外部模型的 Block-v1 训练。
 - 有单独兼容环境时以 MTRC_IPT_EDVR_PYTHON、MTRC_IPT_BASICVSRPP_PYTHON 指定 Python 3.11 解释器绝对路径。launch 按任务调用。直接 smoke、run、infer、score、evaluate 要用相应解释器。原生 mmcv-full 路线需要匹配的独立构建且在独立 TOML 指定 dcn_backend="mmcv"，该路线本地未验证。
 
 ## 4 CUDA、关键算子与正式清单
@@ -193,6 +193,16 @@ IPT_SESSION="ipt-$RUN" scripts/launch_server.sh --strict --run-id "$RUN" --gpu a
 按最近完整 epoch 恢复。外部模型用 last.pt，WBTSN 按 stage1、stage2 依次恢复，TRCM 用 model_stage2/latest.pt。训练已完成且哈希一致的任务跳过训练，重新检查评价，已完整预测的目标复用预测。若缺少正式 best、配置有变、哈希不符，先排查并保留旧目录，禁止重命名 latest 充当 best。仅需补评可使用下一节命令。
 
 每个外部阶段均写入 best_val_mae.pt、best_val_full_psnr.pt、best_val_blind_psnr.pt、last.pt 和与预设最佳字节一致的 best.pt。selection.json 记录各轮最佳分数、摘要与早停计数。WBTSN Stage II 冻结并核对 Stage I 正式最佳。达到上限或经核验的早停都能进入后续阶段及自动评价。只在 val 选优。
+
+检查每阶段 selection.json 的 early_stopping 和 last.pt 中的对应状态。对照 epochs.csv、status.json 核实 actual_epochs、best_epoch、reference_epoch、bad_epochs 和 stop_reason。验证提升恰好 0.01 dB 时只继续累计耐心，若创下新高仍更新最佳权重。WBTSN 两阶段分别检查 stage1/ 与 stage2/。两轮 quick 或 production-smoke 的有效最低轮数为 2，仅限独立测试配置。
+
+|stop_reason|判定和操作|
+|---|---|
+|early_stopping|达到最低轮数且满足耐心条件，在上限前结束。允许进入下一阶段或评价|
+|max_epochs_reached|达到上限，最后 5 轮没有超过阈值的参考值更新。按预设最佳评价|
+|potentially_not_converged|达到上限，最后 5 轮仍有超过阈值的参考值更新。标记可能尚未收敛，按预设最佳评价，禁止自动加训|
+
+计数从首轮开始，首轮建立参考值不计作提升。协议已变更，旧版断点须保留在原 run_id，使用新编号运行修订协议。
 
 config_snapshot.json、train_manifest.json 与 val_manifest.json 用于恢复。Git HEAD、四个子模块实际提交、源码、数据内容、初始化权重、模型配置、消融、光流来源或选优策略变化时拒绝原地续训。保留原目录，需新实验时执行 `RUN="ipt-$(date +%Y%m%d-%H%M%S)"`，重新设置 `L="$R/logs/$RUN"`，建目录并复查配置后按第 6 节启动。禁止直接编辑旧快照。
 

@@ -14,8 +14,11 @@ poll_seconds = 60
 memory_reserve_mib = 2048
 
 [early_stopping]
+monitor = "val_blind_psnr"
+mode = "max"
 patience = 15
-min_delta = 0.0
+min_delta = 0.01
+recent_epochs = 5
 
 # Only the separate finetune command can use these optional overrides.
 # The epoch limit is required on that command, never inherited from phase one.
@@ -45,6 +48,7 @@ name = "Exp01 BPCNet"
 model = "bpcnet"
 training_dataset = "general"
 enabled = true
+min_epochs = 40
 epochs = 100
 batch_size = 2
 patch_size = 256
@@ -55,6 +59,8 @@ name = "Exp02 WBTSN Stage I + Stage II"
 model = "wbtsn"
 training_dataset = "general"
 enabled = true
+min_epochs_stage1 = 40
+min_epochs_stage2 = 20
 epochs_stage1 = 100
 epochs_stage2 = 60
 batch_size_stage1 = 2
@@ -76,6 +82,7 @@ model = "edvr"
 training_dataset = "general"
 variant = "standard"
 enabled = true
+min_epochs = 40
 epochs = 100
 batch_size = 1
 patch_size = 128
@@ -93,6 +100,7 @@ variant = "standard"
 dcn_backend = "torchvision"
 spynet_pretrained = "~/.cache/mtrc-ipt/spynet_20210409-c6c1bd09.pth" # or "random"
 enabled = true
+min_epochs = 40
 epochs = 100
 batch_size = 1
 patch_size = 256

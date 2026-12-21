@@ -254,7 +254,10 @@ def _train_wbtsn_stage2(
     base_model = build_model("wbtsn", experiment, 5).to(device)
     snapshot_hash = sha256(run_dir / "config_snapshot.json")
     metric = experiment["selection_metric"]
-    stage1_selection, _ = selection.verify(run_dir / "stage1", metric, snapshot_hash)
+    first_policy = selection.stage_policy(experiment, "stage1")
+    stage1_selection, _ = selection.verify(run_dir / "stage1", metric, snapshot_hash, first_policy)
+    if not selection.finished(stage1_selection, experiment["epochs_stage1"], first_policy):
+        raise RuntimeError("Incomplete WBTSN Stage I")
     peaks = hardware.Peaks(run_dir, device)
     base_ckpt = _load_checkpoint(stage1_best, torch.device("cpu"))
     base_model.load_state_dict(_model_state(base_ckpt))
@@ -303,7 +306,9 @@ def _train_wbtsn_stage2(
 
     winners, stop = {}, {}
     if runtime["resume"] and last_path.is_file():
-        meta, _ = selection.verify(last_path.parent, metric, snapshot_hash)
+        meta, _ = selection.verify(
+            last_path.parent, metric, snapshot_hash, selection.stage_policy(experiment, "stage2")
+        )
         winners, stop = meta["winners"], meta["early_stopping"]
         state = _load_checkpoint(last_path, torch.device("cpu"))
         if (
@@ -441,9 +446,9 @@ def _train_wbtsn_stage2(
         }
         record["learning_rate"] = g_optimizer.param_groups[0]["lr"]
         record["stage"] = "stage2"
-        print(record, flush=True)
         best_mae = min(best_mae, record["val_full_mae"])
         save_stage2(epoch, record)
+        print(record, flush=True)
         _append_epoch_csv(run_dir / "epochs.csv", record)
         pause_for_test("stage2", epoch)
         _set_status(
@@ -547,7 +552,8 @@ def run_baseline(
         metric = config["selection_metric"]
         winners, stop = {}, {}
         if runtime["resume"] and last_path.is_file():
-            meta, _ = selection.verify(primary, metric, snapshot_hash)
+            stage = "stage1" if model_name == "wbtsn" else "training"
+            meta, _ = selection.verify(primary, metric, snapshot_hash, selection.stage_policy(config, stage))
             winners, stop = meta["winners"], meta["early_stopping"]
             state = _load_checkpoint(last_path, torch.device("cpu"))
             if (
@@ -652,11 +658,11 @@ def run_baseline(
                 "learning_rate": float(optimizer.param_groups[0]["lr"]),
             }
             record["stage"] = "stage1" if model_name == "wbtsn" else "training"
-            print(record, flush=True)
             best_mae = min(best_mae, record["val_full_mae"])
             payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae, config, scheduler)
             selection.save(primary, payload, record, winners, metric, snapshot_hash, stop)
             del payload
+            print(record, flush=True)
             _append_epoch_csv(run_dir / "epochs.csv", record)
             pause_for_test(record["stage"], epoch)
             _set_status(
@@ -696,7 +702,7 @@ def run_baseline(
             stage="complete",
             epoch=final["last"]["epoch"],
             early_stopped=final["early_stopping"]["stopped"],
-            bad_epochs=final["early_stopping"]["bad_epochs"],
+            **final["early_stopping"],
             total_epochs=total_epochs,
             global_step=global_step,
             best_val_mae=best_mae,
