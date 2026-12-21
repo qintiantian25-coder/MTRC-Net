@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import math
 import re
+import subprocess
+import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -11,9 +15,12 @@ import cv2
 import numpy as np
 
 from evaluation import evaluate as formal_metrics
-from .data import PairedFrameDataset
-from .inference import predict_baseline, predict_trcm
-from .settings import Paths, TABLE_MATRIX_CONFIG, load_experiment_config, load_toml
+
+from . import manifest
+from .inference import predict
+from .runner import require_complete, weights
+from .settings import TABLE_MATRIX_CONFIG, Paths, load_experiment_config, load_toml
+from .training import _atomic_json, sha256
 
 
 def _read_gray(path: Path) -> np.ndarray:
@@ -31,61 +38,6 @@ def dataset_namespace(dataset_root: Path) -> str:
     resolved = dataset_root.expanduser().resolve()
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
     return f"{_safe_name(resolved.name)}-{digest}"
-
-
-def checkpoint_fingerprint(checkpoint_paths: list[Path]) -> str:
-    digest = hashlib.sha256()
-    for path in checkpoint_paths:
-        if not path.is_file():
-            raise FileNotFoundError(f"Checkpoint is missing: {path}")
-        digest.update(path.name.encode("utf-8"))
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-    return digest.hexdigest()[:16]
-
-
-def _paired_paths(
-    dataset_root: Path,
-    split: str,
-    sequence: bool = False,
-    frame_count: int = 5,
-) -> dict[str, tuple[Path, Path]]:
-    if sequence:
-        dataset = PairedFrameDataset(
-            dataset_root, split, frame_count=frame_count, sequence=True
-        )
-        pairs = {}
-        for _, _, window in dataset.sequence_windows:
-            blur_path, sharp_path = window[frame_count // 2]
-            relative = blur_path.relative_to(dataset.blur_root).as_posix()
-            pairs[relative] = (blur_path, sharp_path)
-        return pairs
-
-    blur_root = dataset_root / f"{split}_blur"
-    sharp_root = dataset_root / f"{split}_sharp"
-    if not blur_root.is_dir() or not sharp_root.is_dir():
-        raise FileNotFoundError(f"Expected {blur_root} and {sharp_root}")
-
-    def files(root: Path) -> dict[str, Path]:
-        supported = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
-        return {
-            path.relative_to(root).as_posix(): path
-            for path in root.rglob("*")
-            if path.is_file() and path.suffix.lower() in supported
-        }
-
-    blur_files, sharp_files = files(blur_root), files(sharp_root)
-    missing_sharp = sorted(blur_files.keys() - sharp_files.keys())
-    missing_blur = sorted(sharp_files.keys() - blur_files.keys())
-    if missing_sharp or missing_blur:
-        raise ValueError(
-            f"Dataset pairing mismatch: missing sharp={missing_sharp[:5]}, "
-            f"missing blur={missing_blur[:5]}"
-        )
-    if not blur_files:
-        raise ValueError(f"No paired images under {blur_root} and {sharp_root}")
-    return {relative: (blur_files[relative], sharp_files[relative]) for relative in blur_files}
 
 
 def _ground_truth_blind_mask(
@@ -111,11 +63,7 @@ def _ground_truth_blind_mask(
         for x, y in blind_coords:
             if 0 <= x < width and 0 <= y < height:
                 points.append((int(x), int(y)))
-    points.extend(
-        (x, y)
-        for x, y in flash_map.get(frame_name, [])
-        if 0 <= x < width and 0 <= y < height
-    )
+    points.extend((x, y) for x, y in flash_map.get(frame_name, []) if 0 <= x < width and 0 <= y < height)
     mask = np.zeros((height, width), dtype=bool)
     if points:
         coords = np.unique(np.asarray(points, dtype=np.int32), axis=0)
@@ -127,7 +75,7 @@ def _psnr_from_sse(squared_error: float, count: int) -> float:
     if count == 0:
         return float("nan")
     mse = squared_error / count
-    return float("inf") if mse == 0 else 10.0 * math.log10(255.0**2 / mse)
+    return 10.0 * math.log10(255.0**2 / max(mse, 1e-12))
 
 
 def _region_masks(blind: np.ndarray) -> dict[str, np.ndarray]:
@@ -155,66 +103,38 @@ def _region_record(error: np.ndarray, mask: np.ndarray) -> dict[str, float | int
     }
 
 
-def _aggregate_paper_rows(rows: list[dict]) -> list[dict]:
-    by_sequence: dict[str, list[dict]] = defaultdict(list)
+def _aggregate_paper_rows(rows):
+    groups = defaultdict(list)
     for row in rows:
-        by_sequence[row["sequence"]].append(row)
-
-    summary: list[dict] = []
-    for sequence, sequence_rows in sorted(by_sequence.items()):
-        record = {
-            "sequence": sequence,
-            "images": len(sequence_rows),
-            "psnr": float(np.mean([row["psnr"] for row in sequence_rows])),
-            "ssim": float(np.mean([row["ssim"] for row in sequence_rows])),
-        }
-        for metric in ("blind_mae", "blind_rmse", "blind_psnr"):
-            numerator_field = {
-                "blind_mae": "blind_abs_sum",
-                "blind_rmse": "blind_sse",
-                "blind_psnr": "blind_sse",
-            }[metric]
-            count = sum(int(row["blind_count"]) for row in sequence_rows)
-            numerator = sum(float(row[numerator_field]) for row in sequence_rows)
-            if count == 0:
-                record[metric] = float("nan")
-            elif metric == "blind_mae":
-                record[metric] = numerator / count
-            elif metric == "blind_rmse":
-                record[metric] = math.sqrt(numerator / count)
-            else:
-                record[metric] = _psnr_from_sse(numerator, count)
-        for field in (key for key in sequence_rows[0] if key.startswith("blind_operable_rate_")):
-            operable_count = sum(
-                float(row[field]) * int(row["blind_count"]) / 100.0
-                for row in sequence_rows
-                if int(row["blind_count"]) > 0
-            )
-            record[field] = 100.0 * operable_count / count if count else float("nan")
-        summary.append(record)
-
-    if rows:
-        count = sum(int(row["blind_count"]) for row in rows)
-        blind_abs = sum(float(row["blind_abs_sum"]) for row in rows)
-        blind_sse = sum(float(row["blind_sse"]) for row in rows)
-        record = {
-            "sequence": "AVERAGE",
-            "images": len(rows),
-            "psnr": float(np.mean([row["psnr"] for row in rows])),
-            "ssim": float(np.mean([row["ssim"] for row in rows])),
-            "blind_mae": blind_abs / count if count else float("nan"),
-            "blind_rmse": math.sqrt(blind_sse / count) if count else float("nan"),
-            "blind_psnr": _psnr_from_sse(blind_sse, count),
-        }
-        for field in (key for key in rows[0] if key.startswith("blind_operable_rate_")):
-            operable_count = sum(
-                float(row[field]) * int(row["blind_count"]) / 100.0
-                for row in rows
-                if int(row["blind_count"]) > 0
-            )
-            record[field] = 100.0 * operable_count / count if count else float("nan")
+        groups[row["sequence"]].append(row)
+    summary = []
+    for seq, batch in [*sorted(groups.items()), ("AVERAGE", rows)]:
+        n = sum(row["blind_count"] for row in batch)
+        absolute = sum(row["blind_abs_sum"] for row in batch)
+        sse = sum(row["blind_sse"] for row in batch)
+        psnr = [row["psnr"] for row in batch if math.isfinite(row["psnr"])]
+        record = dict(
+            sequence=seq,
+            images=len(batch),
+            psnr=float(np.mean(psnr)) if psnr else None,
+            ssim=float(np.mean([row["ssim"] for row in batch])),
+            blind_mae=absolute / n if n else None,
+            blind_rmse=math.sqrt(sse / n) if n else None,
+            blind_psnr=formal_metrics.blind_psnr_from_stats(absolute, sse, n) if n else None,
+        )
+        for t in formal_metrics.BLIND_OPERABLE_THRESHOLDS:
+            tag = formal_metrics.threshold_tag(t)
+            hits = sum(row[f"blind_hits_{tag}"] for row in batch)
+            record[f"blind_operable_rate_{tag}"] = 100 * hits / n if n else None
         summary.append(record)
     return summary
+
+
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def evaluate_predictions(
@@ -226,19 +146,22 @@ def evaluate_predictions(
     severity: str = "general",
     expected_samples: int | None = None,
     checkpoint_id: str | None = None,
-    sequence: bool = False,
-    frame_count: int = 5,
+    rows=None,
+    output_dir=None,
+    raw_root=None,
 ) -> dict[str, Path]:
-    dataset_root = Path(dataset_root or paths.dataset_root)
-    pairs = _paired_paths(dataset_root, split, sequence=sequence, frame_count=frame_count)
-    if expected_samples is not None and len(pairs) != expected_samples:
-        raise ValueError(
-            f"{dataset_root}/{split} has {len(pairs)} paired centers; expected {expected_samples}"
+    if split != "test":
+        raise ValueError("Only test is allowed for formal evaluation")
+    dataset_root = Path(dataset_root or paths.general_root or paths.dataset_root)
+    mask_root = dataset_root / "test_mask"
+    if rows is None:
+        rows = manifest.build(
+            dataset_root / "test_blur", dataset_root / "test_sharp", mask_root, severity, expected_samples
         )
-    mask_root = dataset_root / f"{split}_mask"
-    if not mask_root.is_dir():
-        raise FileNotFoundError(f"Blind-pixel mask directory is required by the formal protocol: {mask_root}")
-
+    pairs = {row["image"]: (Path(row["input_path"]), Path(row["gt_path"])) for row in rows}
+    if len(pairs) != len(rows):
+        raise ValueError("Duplicate center IDs")
+    mask_root = Path(rows[0]["mask_path"]).parent.parent
     predicted = {
         path.relative_to(output_root).as_posix(): path
         for path in output_root.rglob("*")
@@ -254,20 +177,6 @@ def evaluate_predictions(
     protocol = load_toml(TABLE_MATRIX_CONFIG)["protocols"]
     thresholds = tuple(float(value) for value in protocol["blind_operable_thresholds"])
     mask_cache: dict[str, tuple[np.ndarray | None, dict[str, list[tuple[int, int]]]]] = {}
-    sequences = {Path(relative).parent.as_posix() for relative in pairs}
-    sequences.discard(".")
-    missing_masks = sorted(
-        sequence
-        for sequence in sequences
-        if not (mask_root / sequence / "blind_pixel_coords.csv").is_file()
-    )
-    if "." in {Path(relative).parent.as_posix() for relative in pairs}:
-        if not (mask_root / "001" / "blind_pixel_coords.csv").is_file():
-            missing_masks.append("001")
-    if missing_masks:
-        raise FileNotFoundError(
-            f"Missing formal blind-pixel coordinate files under {mask_root}: {missing_masks[:10]}"
-        )
     records: list[dict] = []
     for relative_name, (input_path, target_path) in sorted(pairs.items()):
         relative = Path(relative_name)
@@ -279,6 +188,13 @@ def evaluate_predictions(
                 f"Image shape mismatch for {relative}: prediction={prediction.shape}, "
                 f"input={source.shape}, target={target.shape}"
             )
+        if raw_root:
+            raw = np.load(raw_root / (relative_name + ".npy"), allow_pickle=False)
+            if raw.shape != target.shape or not np.isfinite(raw).all() or raw.min() < 0 or raw.max() > 1:
+                raise ValueError(f"Invalid floating prediction for {relative}")
+            if not np.array_equal(prediction, np.rint(raw * 255).astype(np.uint8)):
+                raise ValueError(f"Raw/PNG mismatch: {relative}")
+            prediction = raw.astype(np.float64) * 255
         error = prediction.astype(np.float64) - target.astype(np.float64)
         blind = _ground_truth_blind_mask(
             mask_root, relative, relative.name, target.shape[0], target.shape[1], mask_cache
@@ -291,13 +207,15 @@ def evaluate_predictions(
         input_abs = float(np.abs(input_error).sum()) if count else 0.0
         row = {
             "image": relative.as_posix(),
+            "severity": severity,
             "sequence": relative.parent.as_posix(),
             "psnr": formal_metrics.calculate_psnr(target, prediction),
             "ssim": float(formal_metrics.calculate_ssim(target, prediction)),
             "blind_mae": blind_abs / count if count else float("nan"),
             "blind_rmse": math.sqrt(blind_sse / count) if count else float("nan"),
             "blind_psnr": formal_metrics.blind_psnr_from_stats(blind_abs, blind_sse, count)
-            if count else float("nan"),
+            if count
+            else float("nan"),
             "blind_count": count,
             "blind_abs_sum": blind_abs,
             "blind_sse": blind_sse,
@@ -306,26 +224,32 @@ def evaluate_predictions(
         }
         for threshold in thresholds:
             tag = formal_metrics.threshold_tag(threshold)
+            row[f"blind_hits_{tag}"] = int((np.abs(blind_error) < threshold).sum())
             row[f"blind_operable_rate_{tag}"] = (
-                100.0 * float((np.abs(blind_error) < threshold).sum()) / count
-                if count else float("nan")
+                100.0 * float((np.abs(blind_error) < threshold).sum()) / count if count else float("nan")
             )
         for region_name, region_mask in _region_masks(blind).items():
             region = _region_record(error, region_mask)
             row[f"{region_name}_count"] = region["count"]
             row[f"{region_name}_sse"] = region["sse"]
-            row[f"{region_name}_psnr"] = region["psnr"]
+            if region_name != "blind":
+                row[f"{region_name}_psnr"] = region["psnr"]
         records.append(row)
 
     if checkpoint_id is None:
         checkpoint_id = output_root.parent.name
     dataset_id = dataset_namespace(dataset_root)
-    output_dir = (
-        paths.results_root / "evaluation" / dataset_id / _safe_name(severity)
-        / _safe_name(experiment_id) / _safe_name(checkpoint_id) / split
+    output_dir = output_dir or (
+        paths.results_root
+        / "evaluation"
+        / dataset_id
+        / _safe_name(severity)
+        / _safe_name(experiment_id)
+        / _safe_name(checkpoint_id)
+        / split
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    detail_path = output_dir / "full_precision.csv"
+    detail_path = output_dir / "per_image_metrics.csv"
     with detail_path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(records[0]))
         writer.writeheader()
@@ -343,18 +267,26 @@ def evaluate_predictions(
     for region in region_names:
         count = sum(int(row[f"{region}_count"]) for row in records)
         sse = sum(float(row[f"{region}_sse"]) for row in records)
-        pooled_rows.append({
-            "region": region,
-            "pixels": count,
-            "sse": sse,
-            "pooled_psnr": _psnr_from_sse(sse, count),
-        })
+        pooled_rows.append(
+            {
+                "region": region,
+                "pixels": count,
+                "sse": sse,
+                "pooled_psnr": _psnr_from_sse(sse, count),
+            }
+        )
     with pooled_path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(pooled_rows[0]))
         writer.writeheader()
         writer.writerows(pooled_rows)
     md_fields = (
-        "sequence", "images", "psnr", "ssim", "blind_mae", "blind_rmse", "blind_psnr",
+        "sequence",
+        "images",
+        "psnr",
+        "ssim",
+        "blind_mae",
+        "blind_rmse",
+        "blind_psnr",
         *(f"blind_operable_rate_{formal_metrics.threshold_tag(threshold)}" for threshold in thresholds),
     )
     markdown_path = output_dir / "paper_format.md"
@@ -367,8 +299,10 @@ def evaluate_predictions(
         "|" + "|".join("---" for _ in md_fields) + "|",
     ]
     for row in summary:
-        values = [str(row[field]) if not isinstance(row[field], float) or math.isfinite(row[field])
-                  else "" for field in md_fields]
+        values = [
+            str(row[field]) if not isinstance(row[field], float) or math.isfinite(row[field]) else ""
+            for field in md_fields
+        ]
         lines.append("| " + " | ".join(values) + " |")
     markdown_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {
@@ -379,85 +313,157 @@ def evaluate_predictions(
     }
 
 
-def evaluate_experiment(
-    experiment_id: str,
-    experiment: dict,
-    paths: Paths,
-    split: str = "test",
-    device_name: str | None = None,
-    dataset_root: Path | None = None,
-    severity: str = "general",
-    expected_samples: int | None = None,
-) -> dict[str, Path]:
-    dataset_root = Path(dataset_root or paths.dataset_root)
-    run_dir = paths.results_root / experiment_id
-    checkpoint_paths: list[Path]
-    if experiment["model"] == "trcm":
-        config_path = run_dir / "training.cfg"
-        checkpoint_path = run_dir / "model_stage2" / "model_best_blockv1_trc.pt"
-        if not checkpoint_path.is_file():
-            for candidate in (
-                run_dir / "model_stage2" / "model_best.pt",
-                run_dir / "model_stage2" / "latest.pt",
-            ):
-                if candidate.is_file():
-                    checkpoint_path = candidate
-                    break
-        stage1 = paths.resolve(paths.stage1_checkpoint)
-        checkpoint_paths = [stage1, checkpoint_path]
-        prediction_root = predict_trcm(
-            experiment_id, paths, config_path, checkpoint_path, split=split,
-            device_name=device_name, dataset_root=dataset_root, severity=severity,
-            checkpoint_id=checkpoint_fingerprint(checkpoint_paths),
+def real_metrics(paths, out, rows):
+    """An author-supplied script owns all no-reference formulae and pooling."""
+    if not paths.real_evaluator or not paths.real_evaluator.is_file():
+        raise FileNotFoundError("SERVER_ONLY: set MTRC_IPT_REAL_EVALUATOR to the approved protocol adapter")
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        result = Path(folder) / "real_metrics.json"
+        subprocess.run(
+            [
+                sys.executable,
+                str(paths.real_evaluator),
+                "--manifest",
+                str(out / "manifest.csv"),
+                "--predictions",
+                str(out / "predictions"),
+                "--output-json",
+                str(result),
+            ],
+            check=True,
         )
-    else:
-        if experiment["model"] == "wbtsn":
-            checkpoint_paths = [run_dir / "best.pt", run_dir / "stage2" / "best.pt"]
-            checkpoint_path = checkpoint_paths[-1]
-        else:
-            checkpoint_path = run_dir / "best.pt"
-            checkpoint_paths = [checkpoint_path]
-        prediction_root = predict_baseline(
-            experiment_id, experiment, paths, split=split, device_name=device_name,
-            dataset_root=dataset_root, severity=severity,
-            checkpoint_id=checkpoint_fingerprint(checkpoint_paths),
-        )
-    return evaluate_predictions(
-        experiment_id, prediction_root, paths, split, dataset_root, severity,
-        expected_samples=expected_samples,
-        sequence=experiment["model"] in {"edvr", "basicvsrpp", "trcm"},
-        frame_count=int(load_experiment_config()["frame_count"]),
+        payload = json.loads(result.read_text())
+    fields = load_toml(TABLE_MATRIX_CONFIG)["protocols"]["real_infrared_metrics"]
+    images = payload["per_image"]
+    if sorted(manifest.ids(images)) != sorted(manifest.ids(rows)):
+        raise ValueError("Real evaluation ID mismatch")
+    for record in [*images, payload["pooled"]]:
+        if not all(math.isfinite(float(record[field])) for field in fields):
+            raise ValueError("Invalid real metrics")
+    _atomic_json(out / "real_metrics.json", payload)
+    write_csv(out / "per_image_metrics.csv", images)
+    write_csv(out / "pooled_metrics.csv", [payload["pooled"]])
+    return payload["pooled"]
+
+
+def evaluate_experiment(experiment_id, experiment, paths, target, device_name=None, action="evaluate"):
+    from .settings import targets
+
+    if target not in targets(paths, experiment):
+        raise ValueError(f"{target} is outside this training/evaluation matrix")
+    root = paths.run(experiment)
+    files, _ = weights(paths, experiment)
+    for file in files:
+        if not file.is_file():
+            raise FileNotFoundError(f"Required best or initialization checkpoint missing: {file}")
+    status = json.loads((root / "status.json").read_text())
+    if status["state"] != "completed" or require_complete(paths, experiment) != status["sha256"]:
+        raise RuntimeError(f"Incomplete or modified run: {root}")
+    snapshot = json.loads((root / "config_snapshot.json").read_text())
+    if snapshot["experiment"] != experiment or snapshot["verification_only"] != load_experiment_config().get(
+        "verification_only", False
+    ):
+        raise ValueError("Inference configuration differs from training")
+    rows = manifest.test_manifest(paths, target)
+    dataset = "block_v1" if target in manifest.SEVERITIES else target
+    hashes = {str(f): status["sha256"][str(f)] for f in files}
+    ckpt = "best-" + manifest.digest(hashes)[:16]
+    out = (
+        paths.results_root
+        / "evaluation"
+        / root.relative_to(paths.results_root / "runs")
+        / dataset
+        / target
+        / ckpt
+        / "test"
+        / manifest.digest(rows)[:16]
     )
+    out.mkdir(parents=True, exist_ok=True)
+    listing = out / "manifest.csv"
+    if listing.exists():
+        with listing.open() as stream:
+            if list(csv.DictReader(stream)) != rows:
+                raise ValueError(f"Manifest changed: {listing}")
+    else:
+        write_csv(listing, rows)
+    marker = out / "predicted.json"
 
+    def prediction_hashes(row):
+        name = row["image"]
+        hashes = {"prediction": sha256(out / "predictions" / name)}
+        if dataset == "block_v1":
+            hashes["float"] = sha256(out / "float" / (name + ".npy"))
+        return hashes
 
-def evaluate_severities(
-    experiment_id: str,
-    experiment: dict,
-    paths: Paths,
-    severity_root: Path,
-    severities: tuple[str, ...] = ("Q06", "Q12", "Q18", "Q30"),
-    device_name: str | None = None,
-) -> dict[str, dict[str, Path]]:
-    results = {}
-    for severity in severities:
-        results[severity] = evaluate_experiment(
+    if not marker.exists():
+        if action == "score":
+            raise FileNotFoundError(f"Missing complete predictions: {out}")
+        predict(experiment, root, files, rows, out, device_name)
+        _atomic_json(marker, {r["image"]: prediction_hashes(r) for r in rows})
+    predicted = {
+        p.relative_to(out / "predictions").as_posix() for p in (out / "predictions").rglob("*") if p.is_file()
+    }
+    if predicted != set(manifest.ids(rows)) or {r["image"]: prediction_hashes(r) for r in rows} != json.loads(
+        marker.read_text()
+    ):
+        raise ValueError(f"Prediction coverage mismatch or modified images: {out}")
+    if action == "infer":
+        return out / "predictions"
+    if target == "real_ir":
+        if (out / "summary.json").exists() and paths.real_evaluator:
+            old = json.loads((out / "summary.json").read_text())
+            if old["protocol"] != f"{paths.real_evaluator} sha256={sha256(paths.real_evaluator)}":
+                raise RuntimeError("Real evaluator changed. Use a new run ID")
+        values = real_metrics(paths, out, rows)
+        protocol = f"{paths.real_evaluator} sha256={sha256(paths.real_evaluator)}"
+    else:
+        outputs = evaluate_predictions(
             experiment_id,
-            experiment,
+            out / "predictions",
             paths,
-            split="val",
-            device_name=device_name,
-            dataset_root=severity_root / severity,
-            severity=severity,
-            expected_samples=461,
+            severity=target,
+            rows=rows,
+            output_dir=out,
+            raw_root=out / "float" if dataset == "block_v1" else None,
         )
-    return results
+        if dataset == "general":
+            with outputs["paper_csv"].open() as stream:
+                avg = list(csv.DictReader(stream))[-1]
+            values = {k: float(v) if v else None for k, v in avg.items() if k not in ("sequence", "images")}
+            protocol = "evaluate.py uint8 mean PSNR/SSIM, blind pixel pooling, strict OR"
+        else:
+            with outputs["pooled_csv"].open() as stream:
+                values = {
+                    r["region"]: float(r["pooled_psnr"]) if int(r["pixels"]) else None
+                    for r in csv.DictReader(stream)
+                }
+            protocol = "Trainer_BlockV1.validate regions, FP32 predictions, pooled SSE"
+    summary = dict(
+        **snapshot,
+        model=experiment["model"],
+        variant=experiment.get("variant", "default"),
+        test_dataset=dataset,
+        split="test",
+        severity=target,
+        checkpoint=hashes,
+        checkpoint_id=ckpt,
+        manifest=str(listing),
+        manifest_sha256=sha256(listing),
+        ids_sha256=manifest.digest(manifest.ids(rows)),
+        images=len(rows),
+        protocol=protocol,
+        git_revision=(root / "git_revision.txt").read_text(),
+        metrics=str(out / "per_image_metrics.csv"),
+        pooled=str(out / "pooled_metrics.csv"),
+        metrics_sha256=sha256(out / "per_image_metrics.csv"),
+        pooled_sha256=sha256(out / "pooled_metrics.csv"),
+        values=values,
+    )
+    _atomic_json(out / "summary.json", summary)
+    return out / "summary.json"
 
 
-def evaluate_all(paths: Paths, include_trcm: bool = True) -> dict[str, dict[str, Path]]:
-    config = load_experiment_config()
-    results = {}
-    for experiment_id, experiment in config["experiments"].items():
-        if not experiment.get("enabled", False) or (not include_trcm and experiment["model"] == "trcm"):
-            continue
-        results[experiment_id] = evaluate_experiment(experiment_id, experiment, paths)
-    return results
+def evaluate_severities(experiment_id, experiment, paths, device_name=None):
+    return {
+        q: evaluate_experiment(experiment_id, experiment, paths, q, device_name) for q in manifest.SEVERITIES
+    }

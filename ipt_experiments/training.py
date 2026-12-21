@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
 import random
-import shutil
 import time
 import traceback
 from datetime import datetime, timezone
@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader
 from .data import PairedFrameDataset
 from .metrics import reconstruction_metrics
 from .models import build_model, build_wbtsn_stage2, image_output
-from .settings import Paths
+from .settings import Paths, load_experiment_config
 
 _WAVELET_TRANSFORMS: dict[tuple[str, str], torch.nn.Module] = {}
 
@@ -77,16 +77,25 @@ def _loader(dataset: PairedFrameDataset, batch_size: int, workers: int, shuffle:
         shuffle=shuffle,
         num_workers=workers,
         pin_memory=torch.cuda.is_available(),
-        persistent_workers=workers > 0,
+        persistent_workers=False,
         drop_last=shuffle and len(dataset) >= batch_size,
     )
 
 
 def _loss_baseline(predictions, target, model_name: str, device: torch.device) -> torch.Tensor:
-    if not isinstance(predictions, (tuple, list)):
+    if model_name in ("bpcnet", "wbtsn"):
+        if (
+            not isinstance(predictions, (tuple, list))
+            or len(predictions) != 5
+            or predictions[0].shape != target.shape
+        ):
+            raise ValueError(f"Expected image and four wavelet bands from {model_name}")
+    else:
+        if predictions.shape != target.shape:
+            raise ValueError("Training dimensions differ")
         return F.l1_loss(predictions, target)
 
-    image, low, high_lh, high_hl, high_hh = predictions
+    image, low, high_hl, high_lh, high_hh = predictions
     if model_name == "bpcnet":
         from pytorch_wavelets import DWTForward
 
@@ -95,8 +104,8 @@ def _loss_baseline(predictions, target, model_name: str, device: torch.device) -
             _WAVELET_TRANSFORMS[key] = DWTForward(J=1, mode="zero", wave="haar").to(device)
         transform = _WAVELET_TRANSFORMS[key]
         target_low, target_high = transform(target)
-        target_high_lh = target_high[0][:, :, 0]
-        target_high_hl = target_high[0][:, :, 1]
+        target_high_hl = target_high[0][:, :, 0]
+        target_high_lh = target_high[0][:, :, 1]
         target_high_hh = target_high[0][:, :, 2]
         return (
             F.mse_loss(image, target)
@@ -105,7 +114,7 @@ def _loss_baseline(predictions, target, model_name: str, device: torch.device) -
             + F.mse_loss(high_hl, target_high_hl)
             + F.mse_loss(high_hh, target_high_hh)
         )
-    target_low, target_high_lh, target_high_hl, target_high_hh = _wavelet_targets(target, device)
+    target_low, target_high_hl, target_high_lh, target_high_hh = _wavelet_targets(target, device)
     return F.mse_loss(image, target) + 0.25 * (
         F.mse_loss(low, target_low)
         + F.mse_loss(high_lh, target_high_lh)
@@ -115,14 +124,11 @@ def _loss_baseline(predictions, target, model_name: str, device: torch.device) -
 
 
 def _wavelet_targets(target: torch.Tensor, device: torch.device):
-    root = Path(__file__).resolve().parents[1] / "third_party" / "wbtsn"
-    if str(root) not in os.sys.path:
-        os.sys.path.insert(0, str(root))
-    from model import WT
+    from .upstream import wbtsn
 
     key = ("wbtsn", str(device))
     if key not in _WAVELET_TRANSFORMS:
-        _WAVELET_TRANSFORMS[key] = WT(in_ch=1).to(device)
+        _WAVELET_TRANSFORMS[key] = wbtsn().WT(in_ch=1).to(device)
     transform = _WAVELET_TRANSFORMS[key]
     return transform(target)
 
@@ -206,7 +212,7 @@ def _make_payload(
         "python_rng_state": random.getstate(),
         "numpy_rng_state": np.random.get_state(),
         "torch_rng_state": torch.get_rng_state(),
-        "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "cuda_rng_state": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
     }
 
 
@@ -216,9 +222,32 @@ def _restore_rng(checkpoint: dict[str, Any]) -> None:
     if "numpy_rng_state" in checkpoint:
         np.random.set_state(checkpoint["numpy_rng_state"])
     if "torch_rng_state" in checkpoint:
-        torch.set_rng_state(checkpoint["torch_rng_state"])
+        torch.set_rng_state(checkpoint["torch_rng_state"].cpu())
     if torch.cuda.is_available() and checkpoint.get("cuda_rng_state") is not None:
-        torch.cuda.set_rng_state_all(checkpoint["cuda_rng_state"])
+        state = checkpoint["cuda_rng_state"]
+        if isinstance(state, list):  # Earlier checkpoints saved the state for every visible device.
+            state = state[torch.cuda.current_device()]
+        torch.cuda.set_rng_state(state.cpu())
+
+
+def sha256(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def pause_for_test(stage, epoch):
+    if (
+        epoch == 0
+        and os.getenv("MTRC_IPT_TEST_INTERRUPT") == stage
+        and load_experiment_config().get("verification_only")
+    ):
+        raise InterruptedError(f"Bounded verification interrupt after {stage} checkpoint")
+
+
+def _check_grad(model):
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
+    if not norm:
+        raise FloatingPointError("No nonzero gradient")
 
 
 def _train_wbtsn_stage2(
@@ -235,10 +264,13 @@ def _train_wbtsn_stage2(
     if not stage1_best.is_file():
         raise FileNotFoundError(f"WBTSN Stage I best checkpoint is required: {stage1_best}")
 
-    base_model = build_model("wbtsn", experiment, int(runtime["frame_count"])).to(device)
+    stage1_hash = sha256(stage1_best)
+    base_model = build_model("wbtsn", experiment, 5).to(device)
     base_ckpt = _load_checkpoint(stage1_best, device)
     base_model.load_state_dict(_model_state(base_ckpt))
+    del base_ckpt
     base_model.eval()
+    print(f"WBTSN Stage I frozen: {stage1_hash}", flush=True)
     for parameter in base_model.parameters():
         parameter.requires_grad_(False)
 
@@ -270,9 +302,11 @@ def _train_wbtsn_stage2(
     global_step = 0
 
     if runtime["resume"] and last_path.is_file():
-        state = _load_checkpoint(last_path, device)
+        state = _load_checkpoint(last_path, torch.device("cpu"))
         if state.get("experiment_config") not in (None, experiment):
             raise ValueError(f"WBTSN Stage II checkpoint configuration differs from {experiment_id}")
+        if state["stage1_sha256"] != stage1_hash:
+            raise ValueError("Stage I changed during Stage II")
         generator.load_state_dict(state["generator_state_dict"])
         discriminator.load_state_dict(state["discriminator_state_dict"])
         g_optimizer.load_state_dict(state["g_optimizer_state_dict"])
@@ -281,10 +315,16 @@ def _train_wbtsn_stage2(
         global_step = int(state["global_step"])
         best_mae = float(state["best_val_mae"])
         _restore_rng(state)
+        del state
+    elif experiment.get("init_dir"):
+        warm = _load_checkpoint(Path(experiment["init_dir"]) / "stage2/best.pt", torch.device("cpu"))
+        generator.load_state_dict(warm["generator_state_dict"])
+        discriminator.load_state_dict(warm["discriminator_state_dict"])
 
     def save_stage2(epoch: int):
         state = {
             "checkpoint_version": 1,
+            "stage1_sha256": stage1_hash,
             "generator_state_dict": generator.state_dict(),
             "discriminator_state_dict": discriminator.state_dict(),
             "g_optimizer_state_dict": g_optimizer.state_dict(),
@@ -297,8 +337,10 @@ def _train_wbtsn_stage2(
             "python_rng_state": random.getstate(),
             "numpy_rng_state": np.random.get_state(),
             "torch_rng_state": torch.get_rng_state(),
-            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "cuda_rng_state": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
         }
+        if is_best:
+            _save_checkpoint(best_path, state)
         _save_checkpoint(last_path, state)
 
     for epoch in range(start_epoch, int(experiment["epochs_stage2"])):
@@ -315,17 +357,19 @@ def _train_wbtsn_stage2(
             true_residual = target - smooth
 
             discriminator.requires_grad_(False)
+            real_logits = discriminator(target).detach()
             fake_logits = discriminator(restored)
-            real_logits = discriminator(target)
             g_loss = (
-                float(experiment["lambda_l1_residual"])
-                * F.l1_loss(prediction_residual, true_residual)
+                float(experiment["lambda_l1_residual"]) * F.l1_loss(prediction_residual, true_residual)
                 + float(experiment["lambda_l1_final"]) * F.l1_loss(restored, target)
                 + float(experiment["lambda_adversarial"])
                 * criterion(fake_logits - real_logits.mean(), torch.ones_like(fake_logits))
             )
             g_optimizer.zero_grad(set_to_none=True)
+            if not torch.isfinite(g_loss):
+                raise FloatingPointError(f"Non-finite WBTSN generator loss at step {global_step}")
             g_loss.backward()
+            _check_grad(generator)
             g_optimizer.step()
             discriminator.requires_grad_(True)
 
@@ -343,15 +387,12 @@ def _train_wbtsn_stage2(
                         f"WBTSN Stage II encountered non-finite discriminator loss at step {global_step}"
                     )
                 d_loss.backward()
+                _check_grad(discriminator)
                 d_optimizer.step()
                 discriminator_losses.append(float(d_loss.detach().item()))
-            if not torch.isfinite(g_loss):
-                raise FloatingPointError(f"WBTSN Stage II encountered non-finite generator loss at step {global_step}")
             global_step += 1
             losses.append(float(g_loss.detach().item()))
-            if not math.isfinite(losses[-1]) or not all(
-                math.isfinite(loss) for loss in discriminator_losses
-            ):
+            if not math.isfinite(losses[-1]) or not all(math.isfinite(loss) for loss in discriminator_losses):
                 raise FloatingPointError(f"WBTSN Stage II encountered non-finite loss at step {global_step}")
             status_every = int(runtime.get("status_every_steps", 20))
             if status_every > 0 and global_step % status_every == 0:
@@ -370,6 +411,8 @@ def _train_wbtsn_stage2(
                     error=None,
                 )
 
+        if any(p.requires_grad or p.grad is not None for p in base_model.parameters()):
+            raise RuntimeError("WBTSN Stage I was not frozen")
         generator.eval()
         mae_values, psnr_values = [], []
         with torch.inference_mode():
@@ -384,7 +427,6 @@ def _train_wbtsn_stage2(
             raise ValueError("WBTSN validation set contains no batches")
         val_mae, val_psnr = float(np.mean(mae_values)), float(np.mean(psnr_values))
         record = {
-            "stage": "stage2",
             "epoch": epoch + 1,
             "total_epochs": int(experiment["epochs_stage2"]),
             "global_step": global_step,
@@ -393,24 +435,28 @@ def _train_wbtsn_stage2(
             "val_psnr": val_psnr,
             "epoch_seconds": time.monotonic() - started,
         }
-        _append_epoch_csv(run_dir / "stage2" / "epochs.csv", record)
+        record["learning_rate"] = g_optimizer.param_groups[0]["lr"]
+        record["stage"] = "stage2"
+        print(record, flush=True)
         is_best = val_mae < best_mae
         if is_best:
             best_mae = val_mae
         save_stage2(epoch)
-        if is_best:
-            _save_checkpoint(best_path, _load_checkpoint(last_path, device))
+        _append_epoch_csv(run_dir / "epochs.csv", record)
+        pause_for_test("stage2", epoch)
         _set_status(
             status_path,
             experiment_id=experiment_id,
             name=experiment["name"],
-            stage="stage2",
             state="running",
+            best_val_mae=best_mae,
             **record,
             best_checkpoint=str(best_path),
             last_checkpoint=str(last_path),
             error=None,
         )
+
+    return global_step, best_mae
 
 
 def run_baseline(
@@ -420,18 +466,21 @@ def run_baseline(
     gpu: str | None = None,
 ) -> Path:
     config = json.loads(json.dumps(experiment))
-    global_config = __import__("ipt_experiments.settings", fromlist=["load_experiment_config"]).load_experiment_config()
+    global_config = load_experiment_config()
     runtime = global_config["runtime"]
     _seed_everything(int(runtime["seed"]))
     device_spec = gpu or runtime["device"]
     if device_spec == "auto":
         device_spec = "cuda:0" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_spec)
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_device(device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device requested but CUDA is unavailable: {device}")
 
     data_root = paths.dataset_root
-    run_dir = paths.results_root / experiment_id
+    run_dir = paths.run(config)
+    primary = run_dir / "stage1" if config["model"] == "wbtsn" else run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     status_path = run_dir / "status.json"
     model_name = str(config["model"])
@@ -454,26 +503,37 @@ def run_baseline(
             sequence=sequence,
             minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
         )
-        train_loader = _loader(train_set, int(config["batch_size"]), int(runtime["workers"]), True)
+        train_loader = _loader(
+            train_set,
+            int(config["batch_size_stage1" if model_name == "wbtsn" else "batch_size"]),
+            int(runtime["workers"]),
+            True,
+        )
         val_loader = _loader(val_set, 1, int(runtime["workers"]), False)
         model = build_model(model_name, config, frame_count).to(device)
         learning_rate = float(
             config["learning_rate"] if "learning_rate" in config else config["learning_rate_stage1"]
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-        last_path, best_path = run_dir / "last.pt", run_dir / "best.pt"
+        epochs = int(config["epochs_stage1" if model_name == "wbtsn" else "epochs"])
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs * len(train_loader), eta_min=1e-6)
+            if not sequence
+            else None
+        )
+        amp = bool(runtime["amp"]) and not sequence and device.type == "cuda"
+        scaler = torch.amp.GradScaler("cuda", enabled=amp and not torch.cuda.is_bf16_supported())
+        print(f"{model_name}: {sum(p.numel() for p in model.parameters())} parameters", flush=True)
+        last_path, best_path = primary / "last.pt", primary / "best.pt"
         best_mae, start_epoch, global_step = float("inf"), 0, 0
 
         if runtime["resume"] and last_path.is_file():
-            state = _load_checkpoint(last_path, device)
+            state = _load_checkpoint(last_path, torch.device("cpu"))
             if state.get("experiment_config") not in (None, config):
                 raise ValueError(f"Checkpoint configuration differs from {experiment_id}")
             scheduler_state = state.get("scheduler_state_dict")
-            if scheduler_state is not None:
-                raise ValueError(
-                    f"{experiment_id} checkpoint has a scheduler but this experiment has none configured"
-                )
+            if scheduler is not None:
+                scheduler.load_state_dict(scheduler_state)
             model.load_state_dict(_model_state(state))
             optimizer.load_state_dict(state["optimizer_state_dict"])
             scaler.load_state_dict(state.get("scaler_state_dict", {}))
@@ -481,8 +541,13 @@ def run_baseline(
             global_step = int(state["global_step"])
             best_mae = float(state["best_val_mae"])
             _restore_rng(state)
-
-        epochs = int(config["epochs"] if "epochs" in config else config["epochs_stage1"])
+            del state
+            if not best_path.exists():
+                raise FileNotFoundError(best_path)
+        elif config.get("init_dir"):
+            warm = Path(config["init_dir"]) / primary.relative_to(run_dir) / "best.pt"
+            model.load_state_dict(_model_state(_load_checkpoint(warm, torch.device("cpu"))))
+        print(f"Training {primary} from epoch index {start_epoch}", flush=True)
         _set_status(
             status_path,
             experiment_id=experiment_id,
@@ -506,16 +571,18 @@ def run_baseline(
             for inputs, target, _ in train_loader:
                 inputs, target = inputs.to(device, non_blocking=True), target.to(device, non_blocking=True)
                 optimizer.zero_grad(set_to_none=True)
-                with _amp_context(device, bool(runtime["amp"])):
-                    predictions = model(inputs) if sequence else model(inputs)
+                with _amp_context(device, amp):
+                    predictions = model(inputs)
                     loss = _loss_baseline(predictions, target, model_name, device)
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f"Non-finite loss at epoch {epoch + 1}, step {global_step}")
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                _check_grad(model)
                 scaler.step(optimizer)
                 scaler.update()
+                if scheduler is not None:
+                    scheduler.step()
                 global_step += 1
                 train_losses.append(float(loss.detach().item()))
 
@@ -549,23 +616,24 @@ def run_baseline(
                 "epoch_seconds": epoch_seconds,
                 "learning_rate": float(optimizer.param_groups[0]["lr"]),
             }
-            _append_epoch_csv(run_dir / "epochs.csv", record)
+            record["stage"] = "stage1" if model_name == "wbtsn" else "training"
+            print(record, flush=True)
             is_best = val_metrics["val_mae"] < best_mae
             if is_best:
                 best_mae = val_metrics["val_mae"]
-            payload = _make_payload(
-                model, optimizer, scaler, epoch, global_step, best_mae, config
-            )
-            _save_checkpoint(last_path, payload)
+            payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae, config, scheduler)
             if is_best:
                 _save_checkpoint(best_path, payload)
+            _save_checkpoint(last_path, payload)
+            del payload
+            _append_epoch_csv(run_dir / "epochs.csv", record)
+            pause_for_test(record["stage"], epoch)
             _set_status(
                 status_path,
                 experiment_id=experiment_id,
                 name=config["name"],
                 model=model_name,
                 state="running",
-                stage="training",
                 **record,
                 best_val_mae=best_mae,
                 best_checkpoint=str(best_path),
@@ -575,11 +643,13 @@ def run_baseline(
             )
 
         if model_name == "wbtsn":
-            _train_wbtsn_stage2(experiment_id, config, paths, data_root, run_dir, device, runtime)
+            del model, optimizer, scheduler
+            global_step, best_mae = _train_wbtsn_stage2(
+                experiment_id, config, paths, data_root, run_dir, device, runtime
+            )
             best_path = run_dir / "stage2" / "best.pt"
             last_path = run_dir / "stage2" / "last.pt"
-            stage2_status = json.loads(status_path.read_text(encoding="utf-8"))
-            best_mae = float(stage2_status.get("best_val_mae", best_mae))
+
         total_epochs = int(
             config["epochs_stage2"]
             if model_name == "wbtsn"
@@ -590,7 +660,7 @@ def run_baseline(
             experiment_id=experiment_id,
             name=config["name"],
             model=model_name,
-            state="completed",
+            state="checking",
             stage="complete",
             epoch=total_epochs,
             total_epochs=total_epochs,

@@ -8,7 +8,9 @@ import torch.nn.functional as F
 
 def reconstruction_metrics(prediction: torch.Tensor, target: torch.Tensor) -> dict[str, float]:
     if prediction.shape != target.shape:
-        prediction = F.interpolate(prediction, size=target.shape[-2:], mode="bilinear", align_corners=False)
+        raise ValueError(f"Validation shape mismatch {prediction.shape} and {target.shape}")
+    if not torch.isfinite(prediction).all():
+        raise FloatingPointError("Non-finite validation prediction")
     prediction = prediction.detach().float().clamp(0, 1)
     target = target.detach().float().clamp(0, 1)
     mse = F.mse_loss(prediction, target).item()

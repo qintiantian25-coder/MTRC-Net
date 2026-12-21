@@ -65,6 +65,16 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
         self._isolate_objective()
         self._bv1_val = None
 
+    def save_best_model_tagged(self, epoch, tag):
+        if tag == 'blockv1_trc' and hasattr(self, 'ipt_losses'):
+            from pathlib import Path
+            from ipt_experiments.stage3 import checkpoint_meta
+            from ipt_experiments.training import _save_checkpoint
+            state = self._build_checkpoint_dict(epoch)
+            state.update(checkpoint_meta(self))
+            return _save_checkpoint(Path(self.checkpoint_path) / 'model_best_blockv1_trc.pt', state)
+        return super().save_best_model_tagged(epoch, tag)
+
     def _isolate_objective(self):
         rows = []
         for k in self.ISOLATED_WEIGHT_KEYS:
@@ -467,6 +477,8 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
                 self.save_best_model_tagged(epoch, 'blockv1_trc')
                 print(f'[*] New Best val L_TRC saved at Epoch {epoch + 1} | L_TRC = {val_trc:.6f}')
             except Exception as e:                                       # pragma: no cover
+                if hasattr(self, 'ipt_losses'):
+                    raise
                 print(f'[!] model_best_blockv1_trc.pt 保存失败（忽略）: {e}')
 
         self._bv1_val = dict(val_trc=val_trc, regions=out, dT=dts, dT_strata=d2s,

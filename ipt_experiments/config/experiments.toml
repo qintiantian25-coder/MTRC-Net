@@ -1,20 +1,16 @@
 schema_version = 1
 frame_count = 5
-dataset_key = "dataset_root"
-train_mode = "train"
-validation_mode = "val"
-test_mode = "test"
+
 
 [runtime]
 seed = 20261221
 workers = 4
-checkpoint_every_epochs = 1
 status_every_steps = 20
-validation_every_epochs = 1
 device = "auto"
-amp = true
+amp = false
+real_training_dataset = "general"
+max_utilization = 20
 resume = true
-fail_fast = false
 max_parallel_jobs = 0
 poll_seconds = 60
 memory_reserve_mib = 2048
@@ -27,8 +23,6 @@ epochs = 200
 batch_size = 2
 patch_size = 256
 learning_rate = 0.00003
-gpu = "auto"
-depends_on = []
 
 [experiments.exp02_wbtsn]
 name = "Exp02 WBTSN Stage I + Stage II"
@@ -48,12 +42,11 @@ lambda_l1_residual = 2.0
 lambda_l1_final = 8.0
 lambda_adversarial = 0.0035
 discriminator_updates = 1
-gpu = "auto"
-depends_on = []
 
 [experiments.exp03_edvr]
 name = "Exp03 EDVR"
 model = "edvr"
+variant = "light"
 enabled = true
 epochs = 200
 batch_size = 1
@@ -63,12 +56,13 @@ num_features = 32
 num_extract_blocks = 5
 num_reconstruct_blocks = 10
 deformable_groups = 4
-gpu = "auto"
-depends_on = []
 
 [experiments.exp04_basicvsrpp]
 name = "Exp04 BasicVSR++"
 model = "basicvsrpp"
+variant = "light"
+dcn_backend = "torchvision"
+spynet_pretrained = ""
 enabled = true
 epochs = 200
 batch_size = 1
@@ -76,8 +70,6 @@ patch_size = 256
 learning_rate = 0.0001
 num_features = 32
 num_blocks = 7
-gpu = "auto"
-depends_on = []
 
 [experiments.exp05_trcm_point_sampling]
 name = "Exp05 TRCM Point Sampling (1×1)"
@@ -88,8 +80,6 @@ epochs = 10
 batch_size = 4
 patch_size = 224
 learning_rate = 0.00005
-gpu = "auto"
-depends_on = []
 formal_config = "stage3.cfg"
 initial_checkpoint_key = "trcm_init_checkpoint"
 stage1_checkpoint_key = "stage1_checkpoint"
@@ -103,8 +93,13 @@ epochs = 10
 batch_size = 4
 patch_size = 224
 learning_rate = 0.00005
-gpu = "auto"
-depends_on = []
 formal_config = "stage3.cfg"
 initial_checkpoint_key = "trcm_init_checkpoint"
 stage1_checkpoint_key = "stage1_checkpoint"
+
+[standard.edvr]
+num_features = 64
+deformable_groups = 8
+
+[standard.basicvsrpp]
+num_features = 64

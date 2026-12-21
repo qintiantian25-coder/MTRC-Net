@@ -9,7 +9,6 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-
 _IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff"}
 
 
@@ -75,7 +74,11 @@ class PairedFrameDataset(Dataset):
         blur_files = _image_files(self.blur_root)
         sharp_files = {p.relative_to(self.sharp_root): p for p in _image_files(self.sharp_root)}
 
-        missing = [p.relative_to(self.blur_root) for p in blur_files if p.relative_to(self.blur_root) not in sharp_files]
+        missing = [
+            p.relative_to(self.blur_root)
+            for p in blur_files
+            if p.relative_to(self.blur_root) not in sharp_files
+        ]
         if missing:
             sample = ", ".join(str(p) for p in missing[:5])
             raise FileNotFoundError(
@@ -95,11 +98,12 @@ class PairedFrameDataset(Dataset):
             radius = self.frame_count // 2
             for name, pairs in sorted(self.sequences.items()):
                 pairs.sort(key=lambda pair: _natural_key(pair[0].name))
+                from .manifest import continuous
+
+                continuous([blur for blur, _ in pairs])
                 for start in range(max(0, len(pairs) - self.frame_count + 1)):
                     center = start + radius
-                    self.sequence_windows.append(
-                        (name, center, pairs[start:start + self.frame_count])
-                    )
+                    self.sequence_windows.append((name, center, pairs[start : start + self.frame_count]))
             if not self.sequence_windows:
                 raise ValueError(
                     f"No complete {self.frame_count}-frame temporal windows found under {self.blur_root}"
@@ -128,8 +132,8 @@ class PairedFrameDataset(Dataset):
         height, width = target.shape
         top = random.randint(0, height - patch)
         left = random.randint(0, width - patch)
-        inputs = [image[top:top + patch, left:left + patch] for image in inputs]
-        target = target[top:top + patch, left:left + patch]
+        inputs = [image[top : top + patch, left : left + patch] for image in inputs]
+        target = target[top : top + patch, left : left + patch]
         if random.random() < 0.5:
             inputs = [np.fliplr(image) for image in inputs]
             target = np.fliplr(target)

@@ -1823,6 +1823,12 @@ class Trainer:
         print('          IMAN scheduler base == AFRN base  : OK')
         print('          scheduler_D.last_epoch == R       : OK')
 
+    def _load_training_file(self, path):
+        if getattr(self.config, 'ablation_mode', 'full') in ('point_sampling', 'without_explicit_differences'):
+            # Trusted local checkpoints contain NumPy RNG state. Remap CUDA devices on resume.
+            return torch.load(path, map_location='cpu', weights_only=False)
+        return torch.load(path)
+
     def load_checkpoint(self, path=None, mode='resume'):
 
 
@@ -1925,7 +1931,7 @@ class Trainer:
             return ckpt.get('epoch', 0)
 
         if path:
-            ckpt = torch.load(path)
+            ckpt = self._load_training_file(path)
             epoch = _restore(ckpt)
             if epoch < 0:
                 print(f"[*] Loaded weights from {path}（不继承训练状态，从 epoch 0 开始）")
@@ -1982,7 +1988,7 @@ class Trainer:
             if not os.path.exists(explicit_ckpt):
                 raise FileNotFoundError(
                     f"stage1_pretrained_checkpoint 指向的文件不存在: {explicit_ckpt}")
-            ckpt = torch.load(explicit_ckpt)
+            ckpt = self._load_training_file(explicit_ckpt)
             load_state_compat(self.model.degradation_learning_network, ckpt['model_D_state_dict'])
             print(f"[*] Loaded Stage 1 BDNet from stage1_pretrained_checkpoint: {explicit_ckpt}")
             return

@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-export MTRC_IPT_PROFILE="${MTRC_IPT_PROFILE:-server}"
-export MTRC_IPT_PROJECT_ROOT="${MTRC_IPT_PROJECT_ROOT:-${PROJECT_ROOT}}"
-
-if ! command -v tmux >/dev/null 2>&1; then
-    echo "tmux is required; install it before launching long-running training." >&2
-    exit 2
-fi
-if tmux has-session -t mtrc-ipt-supplementary 2>/dev/null; then
-    echo "tmux session mtrc-ipt-supplementary already exists; inspect it before relaunching." >&2
-    exit 2
-fi
-
-tmux new-session -d -s mtrc-ipt-supplementary \
-    "cd '${PROJECT_ROOT}' && export MTRC_IPT_PROFILE='${MTRC_IPT_PROFILE}' MTRC_IPT_PROJECT_ROOT='${MTRC_IPT_PROJECT_ROOT}' && source .venv/bin/activate && python -m ipt_experiments.cli launch --strict"
-echo "Training scheduler started in tmux session mtrc-ipt-supplementary."
-echo "Attach with: tmux attach -t mtrc-ipt-supplementary"
+cd "$(dirname "$0")/.."
+export MTRC_IPT_PROFILE=server PYTHONDONTWRITEBYTECODE=1
+source .venv-ipt/bin/activate
+session="${IPT_SESSION:-mtrc-ipt-supplementary}"
+logs="${MTRC_IPT_RESULTS_ROOT:-/root/Qtt/MTRC-IPT-Results}/logs"
+mkdir -p "$logs"
+log="$logs/scheduler-$(date +%Y%m%d-%H%M%S)-$$.log"
+# Pass overrides explicitly even if the tmux server predates this shell.
+overrides=()
+for key in ${!MTRC_IPT_@}; do overrides+=("$key=${!key}"); done
+printf -v command '%q ' env "${overrides[@]}" "$PWD/.venv-ipt/bin/python" -Bu -m ipt_experiments.cli launch "$@"
+printf -v logfile '%q' "$log"
+tmux new-session -d -s "$session" -c "$PWD" "$command >> $logfile 2>&1"
+printf 'Scheduler session %s\nLog %s\n' "$session" "$log"

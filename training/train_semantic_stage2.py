@@ -599,7 +599,9 @@ class Trainer_SemanticStage2(Trainer):
                             self.optimizer_detect.step()
                     self.overflow_streak = 0
 
-                if self.config.stage == 2 and hasattr(self.model, 'restoration_network'):
+                if hasattr(self, 'ipt_losses'):
+                    self.ipt_losses.append(float(total_loss.detach()))
+                elif self.config.stage == 2 and hasattr(self.model, 'restoration_network'):
                     with torch.no_grad():
 
 

@@ -104,3 +104,5 @@ ipt_experiments/logs/
 *~
 tmp/
 temp/
+
+.venv-ipt/

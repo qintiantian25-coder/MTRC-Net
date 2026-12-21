@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-export MTRC_IPT_PROFILE="${MTRC_IPT_PROFILE:-server}"
-export MTRC_IPT_PROJECT_ROOT="${MTRC_IPT_PROJECT_ROOT:-${PROJECT_ROOT}}"
-# shellcheck disable=SC1091
-source "${PROJECT_ROOT}/.venv/bin/activate"
-
-cd "${PROJECT_ROOT}"
+cd "$(dirname "$0")/.."
+source .venv-ipt/bin/activate
+export MTRC_IPT_PROFILE=server PYTHONDONTWRITEBYTECODE=1
 git status --short --branch
 git rev-parse HEAD
+git submodule status --recursive
 nvidia-smi
-df -h "${PROJECT_ROOT}"
+df -h .
+python -m pip check
 python -m ipt_experiments.cli dry-run
-python -m ipt_experiments.cli smoke --gpu cuda:0
+python -m ipt_experiments.cli smoke --gpu "${IPT_GPU:-cuda:0}"
 python -m ipt_experiments.cli dry-run --strict
+for target in general Q06 Q12 Q18 Q30; do
+    python -m ipt_experiments.cli manifest --target "$target"
+done
+if [[ -n "${MTRC_IPT_REAL_IR_ROOT:-}" ]]; then
+    python -m ipt_experiments.cli manifest --target real_ir
+fi

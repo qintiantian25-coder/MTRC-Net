@@ -107,9 +107,7 @@ def test_exp05_sampling_ablation_changes_output_from_dense_with_nonzero_weights(
     outputs = []
     for sampling_mode in ("dense", "point_sampling"):
         owner = type("Owner", (), {"bwarp": object(), "_res_baseline": torch.zeros(1, 1, height, width)})()
-        trcm = TRCM(
-            nn.Identity(), owner, head, num_seq=5, ks=3, sampling_mode=sampling_mode
-        )
+        trcm = TRCM(nn.Identity(), owner, head, num_seq=5, ks=3, sampling_mode=sampling_mode)
         trcm.set_fx(torch.zeros(1, 5, 5, height, width))
         outputs.append(trcm(source, torch.empty(0)))
 
@@ -129,3 +127,51 @@ def test_explicit_difference_ablation_changes_only_neighbor_feature_construction
     torch.testing.assert_close(ablated[:, :2], torch.tensor([[[[2.0]], [[0.0]]]]))
     torch.testing.assert_close(full[:, 2:], geometry)
     torch.testing.assert_close(ablated[:, 2:], geometry)
+
+
+def test_full_mtrc_feature_inputs_and_masked_signed_fusion():
+    from inference.mtrc_inference import infer_window
+    from ipt_experiments.settings import WORKSPACE_ROOT
+    from ipt_experiments.stage3 import MODES
+    from models.mtrc_net import build_mtrc_net
+    from models.stage3_trcm import TRCM_TRAINABLE_TOP
+
+    torch.manual_seed(3)
+    cfg, model = build_mtrc_net(WORKSPACE_ROOT / "stage3.cfg", verbose=False)
+    model.eval()
+    rn = model.restoration_network
+    module = rn.trcm_module
+    assert (module.sampling_mode, module.explicit_differences) == ("dense", True)
+    assert {name.split(".")[1] for name, p in model.named_parameters() if p.requires_grad} == set(
+        TRCM_TRAINABLE_TOP
+    )
+    captured = []
+    rn.trcm_head.register_forward_pre_hook(lambda _, args: captured.append(args[0].clone()))
+
+    # A controlled binary detection map tests both sides of the final fusion.
+    def detector(_, args, output):
+        mask = torch.zeros_like(output)
+        mask[..., 8:24, 8:24] = 1
+        return mask
+
+    rn.detect_net.register_forward_hook(detector)
+    x = torch.rand(1, 1, 5, 32, 32)
+    with torch.no_grad():
+        rn.res_conv2.bias.fill_(0.5)
+        rn.trcm_head.net[-1].bias.fill_(-0.1)
+        for mode, differences in [("dense", True), *MODES.values()]:
+            module.sampling_mode, module.explicit_differences = mode, differences
+            out = infer_window(model, x, cfg=cfg)
+            assert (out["delta_T"] < 0).all()
+            assert out["M_b"].sum() == 16**2
+            torch.testing.assert_close(
+                out["Y_final"], (out["Y_Res"] + out["delta_T"] * out["M_b"]).clamp(0, 1)
+            )
+            features, geometry = captured[-1].chunk(2, dim=1)
+            candidates = _noncenter_taps(unfold_taps(module.last["warped_corr"], 3))
+            expected = candidates - rn._res_baseline if differences else candidates
+            torch.testing.assert_close(features, expected * geometry)
+            active = torch.where(geometry.any(dim=(0, 2, 3)))[0].tolist()
+            assert active == ([4, 13, 22, 31] if mode == "point_sampling" else list(range(36)))
+    torch.testing.assert_close(captured[0][:, 36:], captured[-1][:, 36:])
+    assert not torch.equal(captured[0][:, :36], captured[-1][:, :36])

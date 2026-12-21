@@ -70,3 +70,23 @@ def test_edvr_predeblur_and_final_head_are_adapted_to_gray_same_resolution():
     assert model.conv_last.out_channels == 1
     assert output.shape == (1, 1, 65, 77)
     assert source.grad is not None and torch.isfinite(source.grad).all()
+
+
+def test_private_upstream_imports_preserve_mtrc_packages():
+    import sys
+
+    # pkg_resources adds its vendor directory on first import.
+    import pytorch_wavelets  # noqa: F401
+    import torchvision  # noqa: F401
+
+    import models.mtrc_net
+    from ipt_experiments.models import build_bpcnet, build_wbtsn_stage2
+
+    old_path = list(sys.path)
+    aliases = ("models", "models.FCSTN", "model", "config_stage2", "datasets_stage2")
+    before = [sys.modules.get(key) for key in aliases]
+    assert build_bpcnet().down1[1].__class__.__name__ == "FCSTN"
+    generator, discriminator = build_wbtsn_stage2()
+    assert generator and discriminator
+    assert old_path == sys.path and [sys.modules.get(key) for key in aliases] == before
+    assert models.mtrc_net.MTRCNet

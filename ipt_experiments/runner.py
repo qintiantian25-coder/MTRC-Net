@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
+import fcntl
+import json
 import os
+import platform
 import subprocess
 import sys
 import traceback
+from collections import deque
 from pathlib import Path
 
-from .settings import Paths, WORKSPACE_ROOT, load_experiment_config
-from .training import _set_status, run_baseline
+import torch
+
+from .settings import WORKSPACE_ROOT, Paths, load_experiment_config
+from .training import _atomic_json, _load_checkpoint, _set_status, run_baseline, sha256
 
 
 def _trcm_config(
@@ -19,13 +26,13 @@ def _trcm_config(
     gpu: str,
 ) -> Path:
     config = configparser.ConfigParser()
-    formal_config = paths.formal_root / str(experiment.get("formal_config", "stage3.cfg"))
+    formal_config = WORKSPACE_ROOT / str(experiment.get("formal_config", "stage3.cfg"))
     if not formal_config.is_file():
         raise FileNotFoundError(f"Formal MTRC config is missing: {formal_config}")
     with formal_config.open(encoding="utf-8") as stream:
         config.read_file(stream)
 
-    run_dir = paths.results_root / experiment_id
+    run_dir = paths.run(experiment)
     stage2_dir = run_dir / "model_stage2"
     latest = stage2_dir / "latest.pt"
     initial_checkpoint_key = str(experiment.get("initial_checkpoint_key", "trcm_init_checkpoint"))
@@ -50,24 +57,34 @@ def _trcm_config(
     training["num_epochs"] = str(experiment["epochs"])
     training["batch_size"] = str(experiment["batch_size"])
     training["patch_size"] = str(experiment["patch_size"])
-    training["gpu"] = gpu.removeprefix("cuda:")
-    training["trcm_sampling_mode"] = "point_sampling" if experiment["variant"] == "point_sampling" else "dense"
-    training["trcm_explicit_differences"] = str(
-        experiment["variant"] != "without_explicit_differences"
+    training["gpu"] = "0"
+    training["trcm_sampling_mode"] = (
+        "point_sampling" if experiment["variant"] == "point_sampling" else "dense"
     )
+    training["trcm_explicit_differences"] = str(experiment["variant"] != "without_explicit_differences")
     training["ablation_mode"] = str(experiment["variant"])
-    runtime = load_experiment_config()["runtime"]
-    training["nThreads"] = str(runtime["workers"])
+    settings = load_experiment_config()
+    if settings.get("verification_only"):
+        training["nThreads"] = str(settings["runtime"]["workers"])
+    if settings.get("verification_only") or int(training["nThreads"]) == 0:
+        training["persistent_workers"] = "False"
 
     run_dir.mkdir(parents=True, exist_ok=True)
+    config["inference"]["precision_mode"] = "original_fp32"
+    config["evaluation"]["checkpoint"] = str(stage2_dir / "model_best_blockv1_trc.pt")
+    config["inference"]["checkpoint"] = config["evaluation"]["checkpoint"]
     path = run_dir / "training.cfg"
     with path.open("w", encoding="utf-8") as stream:
+        config.write(stream)
+    training["resume_from"] = str(initial)
+    training["resume_mode"] = "finetune"
+    with (run_dir / "inference.cfg").open("w", encoding="utf-8") as stream:
         config.write(stream)
     return path
 
 
 def run_trcm(experiment_id: str, experiment: dict, paths: Paths, gpu: str) -> Path:
-    run_dir = paths.results_root / experiment_id
+    run_dir = paths.run(experiment)
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "training.log"
     config_path = run_dir / "training.cfg"
@@ -94,13 +111,16 @@ def run_trcm(experiment_id: str, experiment: dict, paths: Paths, gpu: str) -> Pa
         )
         env = os.environ.copy()
         env["MTRC_IPT_PROFILE"] = paths.profile
-        env["PYTHONPATH"] = os.pathsep.join(
-            filter(None, (str(WORKSPACE_ROOT), env.get("PYTHONPATH", "")))
-        )
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(WORKSPACE_ROOT), env.get("PYTHONPATH", ""))))
+        if not gpu.startswith("cuda:"):
+            raise ValueError("Formal Stage-3 trainer requires CUDA")
+        env["CUDA_VISIBLE_DEVICES"] = gpu.split(":")[1]
+        env["MKL_THREADING_LAYER"] = "GNU"  # torch uses libgomp in the Stage-3 subprocess
         command = [
             sys.executable,
-            "-m",
-            "training.main_semantic_stage2_mgtrc",
+            "-u",
+            "main.py",
+            "--train",
             "--config_path",
             str(config_path),
         ]
@@ -110,6 +130,7 @@ def run_trcm(experiment_id: str, experiment: dict, paths: Paths, gpu: str) -> Pa
             config=str(config_path),
         )
         with log_path.open("a", encoding="utf-8") as log:
+            offset = log.tell()
             log.write("\n=== Launch ===\n")
             log.write(" ".join(command) + "\n")
             log.flush()
@@ -122,7 +143,7 @@ def run_trcm(experiment_id: str, experiment: dict, paths: Paths, gpu: str) -> Pa
                 check=False,
             )
         if completed.returncode:
-            excerpt = _last_log_lines(log_path)
+            excerpt = _last_log_lines(log_path, offset=offset)
             raise RuntimeError(
                 f"TRCM command exited with code {completed.returncode}. "
                 f"Reproduce: {' '.join(command)}\nLast log lines:\n{excerpt}"
@@ -140,34 +161,229 @@ def run_trcm(experiment_id: str, experiment: dict, paths: Paths, gpu: str) -> Pa
             config=str(config_path),
         )
         raise
-    _set_status(
-        run_dir / "status.json",
-        experiment_id=experiment_id,
-        name=experiment["name"],
-        state="completed",
-        stage="complete",
-        log=str(log_path),
-        config=str(config_path),
-    )
     return run_dir / "model_stage2" / "model_best_blockv1_trc.pt"
 
 
-def run_experiment(experiment_id: str, paths: Paths, gpu: str):
-    experiments = load_experiment_config()["experiments"]
-    try:
-        experiment = experiments[experiment_id]
-    except KeyError as exc:
-        raise ValueError(f"Unknown experiment {experiment_id!r}; choose from {sorted(experiments)}") from exc
-    if not experiment.get("enabled", False):
-        raise ValueError(f"Experiment is disabled: {experiment_id}")
-    if experiment["model"] == "trcm":
-        return run_trcm(experiment_id, experiment, paths, gpu)
-    return run_baseline(experiment_id, experiment, paths, gpu)
+def weights(paths, exp):
+    root = paths.run(exp)
+    if exp["model"] == "trcm":
+        return [
+            paths.stage1_checkpoint,
+            paths.trcm_init_checkpoint,
+            root / "model_stage2/model_best_blockv1_trc.pt",
+        ], root / "model_stage2/latest.pt"
+    if exp["model"] == "wbtsn":
+        return [
+            root / "stage1/best.pt",
+            root / "stage2/best.pt",
+        ], root / "stage2/last.pt"
+    return [root / "best.pt"], root / "last.pt"
 
 
-def _last_log_lines(path: Path, count: int = 30) -> str:
+def require_complete(paths, exp):
+    files, last = weights(paths, exp)
+    for path in [*files, last]:
+        if not path.is_file():
+            raise FileNotFoundError(f"Required checkpoint missing: {path}")
+    if exp["model"] == "wbtsn":
+        stage1_last = files[0].with_name("last.pt")
+        primary = _load_checkpoint(stage1_last, torch.device("cpu"))
+        if primary["epoch"] + 1 != exp["epochs_stage1"] or not primary["optimizer_state_dict"]["state"]:
+            raise RuntimeError(f"Stage I incomplete: {stage1_last}")
+        del primary
+    for path in (last, files[-1]):
+        state = _load_checkpoint(path, torch.device("cpu"))
+        limit = exp.get("epochs", exp.get("epochs_stage2"))
+        if (
+            state["global_step"] < 1
+            or not 0 <= state["epoch"] < limit
+            or (path == last and state["epoch"] + 1 != limit)
+        ):
+            raise RuntimeError(f"Training incomplete: {path}")
+        if exp["model"] == "trcm":
+            if state["variant"] != exp["variant"] or not state["optimizer_R_state_dict"]["state"]:
+                raise RuntimeError(f"Bad TRCM checkpoint: {path}")
+            if path == last:
+                best_epoch = state["best_blockv1_trc_epoch"]
+            elif state["epoch"] != best_epoch:
+                raise RuntimeError("Best TRCM epoch differs from latest record")
+        elif state["experiment_config"] != exp:
+            raise RuntimeError(f"Checkpoint config mismatch: {path}")
+        if exp["model"] != "trcm":
+            optimizers = (
+                ("g_optimizer_state_dict", "d_optimizer_state_dict")
+                if exp["model"] == "wbtsn"
+                else ("optimizer_state_dict",)
+            )
+            if any(not state[k]["state"] for k in optimizers):
+                raise RuntimeError(f"Incomplete optimizer: {path}")
+        if exp["model"] == "wbtsn" and state["stage1_sha256"] != sha256(files[0]):
+            raise RuntimeError("WBTSN Stage I and II mismatch")
+        del state
+    return {str(path): sha256(path) for path in [*files, last]}
+
+
+def prepare(key, paths):
+    config = load_experiment_config()
+    exp = config["experiments"][key].copy()
+    if not exp["enabled"] or (exp["model"] == "trcm" and paths.training_dataset != "block_v1"):
+        raise ValueError(f"Invalid experiment/dataset: {key}/{paths.training_dataset}")
+    if (
+        exp["model"] != "trcm"
+        and paths.training_dataset == "block_v1"
+        and os.getenv("MTRC_IPT_INIT_GENERAL_RUN")
+    ):
+        general = paths.bind("general", os.environ["MTRC_IPT_INIT_GENERAL_RUN"])
+        exp["init_dir"] = str(general.run(exp))
+    return exp
+
+
+def _general_initialization(paths, key, exp, verification):
+    general = paths.bind("general", os.environ["MTRC_IPT_INIT_GENERAL_RUN"])
+    root = general.run(exp)
+    snapshot = json.loads((root / "config_snapshot.json").read_text())
+    source = snapshot["experiment"]
+    # The target may have a shorter schedule, but must use the same architecture.
+    architecture = (
+        "model",
+        "variant",
+        "generator_base_channels",
+        "generator_residual_blocks",
+        "num_features",
+        "num_extract_blocks",
+        "num_reconstruct_blocks",
+        "deformable_groups",
+        "num_blocks",
+        "dcn_backend",
+    )
+    if (
+        snapshot["experiment_id"] != key
+        or snapshot["training_dataset"] != "general"
+        or snapshot["run_id"] != general.run_id
+        or snapshot["verification_only"] != verification
+        or any(source.get(k) != exp.get(k) for k in architecture)
+    ):
+        raise ValueError(f"Incompatible General initialization: {root}")
+    original = json.loads((root / "status.json").read_text())
+    if original["state"] != "completed" or original["sha256"] != require_complete(general, source):
+        raise ValueError("General initialization run incomplete or modified")
+    return weights(general, source)[0]
+
+
+def run_experiment(experiment_id, paths, gpu):
+    from .manifest import check_training
+
+    exp = prepare(experiment_id, paths)
+    root = paths.run(exp)
+    root.mkdir(parents=True, exist_ok=True)
+    status = root / "status.json"
+    runtime = load_experiment_config()["runtime"]
+    if gpu == "auto":
+        gpu = "cuda:0" if torch.cuda.is_available() else "cpu"
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        config = dict(
+            experiment_id=experiment_id,
+            experiment=exp,
+            runtime=runtime,
+            training_dataset=paths.training_dataset,
+            dataset_root=str(paths.dataset_root),
+            run_id=paths.run_id,
+            verification_only=load_experiment_config().get("verification_only", False),
+        )
+        inputs = []
+        if exp["model"] == "trcm":
+            inputs = [
+                paths.stage1_checkpoint,
+                paths.trcm_init_checkpoint,
+                WORKSPACE_ROOT / "stage3.cfg",
+            ]
+        if exp.get("spynet_pretrained"):
+            inputs.append(exp["spynet_pretrained"])
+        if exp.get("init_dir"):
+            inputs.extend(_general_initialization(paths, experiment_id, exp, config["verification_only"]))
+        config["init_sha256"] = {str(path): sha256(path) for path in inputs}
+        snapshot = root / "config_snapshot.json"
+        if snapshot.exists():
+            if json.loads(snapshot.read_text()) != config:
+                raise ValueError(f"Configuration changed. Choose another run ID: {root}")
+            if status.exists() and json.loads(status.read_text()).get("state") == "completed":
+                if require_complete(paths, exp) != json.loads(status.read_text())["sha256"]:
+                    raise RuntimeError(f"Checkpoint changed: {root}")
+                print(f"SKIP completed {root}")
+                return weights(paths, exp)[0][-1]
+            if not runtime["resume"]:
+                raise ValueError("Use a new run ID or enable resume")
+        else:
+            _atomic_json(snapshot, config)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=WORKSPACE_ROOT, text=True)
+            pins = subprocess.check_output(["git", "submodule", "status"], cwd=WORKSPACE_ROOT, text=True)
+            (root / "git_revision.txt").write_text(revision + pins)
+            _atomic_json(
+                root / "environment.json",
+                dict(
+                    python=sys.version,
+                    executable=sys.executable,
+                    platform=platform.platform(),
+                    torch=torch.__version__,
+                    cuda=torch.version.cuda,
+                    packages=subprocess.check_output(
+                        [sys.executable, "-m", "pip", "freeze"], text=True
+                    ).splitlines(),
+                ),
+            )
+        _set_status(
+            status,
+            experiment_id=experiment_id,
+            state="running",
+            device=gpu,
+            error=None,
+            traceback=None,
+            oom=False,
+            failed_at=None,
+            evaluation_state=None,
+        )
+        try:
+            check_training(paths, exp)
+            if exp["model"] == "trcm":
+                best = run_trcm(experiment_id, exp, paths, gpu)
+            else:
+                with (root / "training.log").open("a", buffering=1) as log:
+                    with (
+                        contextlib.redirect_stdout(log),
+                        contextlib.redirect_stderr(log),
+                    ):
+                        best = run_baseline(experiment_id, exp, paths, gpu)
+            hashes = require_complete(paths, exp)
+            _set_status(
+                status,
+                state="completed",
+                stage="complete",
+                sha256=hashes,
+                best_checkpoint=str(best),
+            )
+            return best
+        except BaseException as exc:
+            with (root / "training.log").open("a") as log:
+                traceback.print_exc(file=log)
+            _set_status(
+                status,
+                state="failed",
+                error=str(exc),
+                oom="out of memory" in str(exc).lower(),
+                traceback=traceback.format_exc(),
+            )
+            raise
+
+
+def _last_log_lines(path: Path, count: int = 30, offset: int = 0) -> str:
     if not path.is_file():
         return "(log not created)"
+    lines = deque(maxlen=count)
+    oom = False
     with path.open(encoding="utf-8", errors="replace") as stream:
-        lines = stream.readlines()
-    return "".join(lines[-count:])
+        stream.seek(offset)
+        for line in stream:
+            oom |= "out of memory" in line.lower() or "outofmemoryerror" in line.lower()
+            lines.append(line)
+    return ("Out of memory during current launch\n" if oom else "") + "".join(lines)

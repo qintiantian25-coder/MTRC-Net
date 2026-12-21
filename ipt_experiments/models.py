@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import torch
 from torch import nn
 
+from . import upstream
 from .settings import WORKSPACE_ROOT
-
 
 THIRD_PARTY = WORKSPACE_ROOT / "third_party"
 
@@ -19,17 +17,6 @@ def _require_repo(name: str, *files: str) -> Path:
     if missing:
         raise FileNotFoundError(f"Third-party source is missing: {', '.join(missing)}")
     return root
-
-
-def _load_module(name: str, file_path: Path):
-    sys.path.insert(0, str(file_path.parent))
-    spec = importlib.util.spec_from_file_location(name, file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot import module {name!r} from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 class VideoModelAdapter(nn.Module):
@@ -51,7 +38,7 @@ class VideoModelAdapter(nn.Module):
         self.required_input_size = required_input_size
 
     def forward(self, sequence: torch.Tensor) -> torch.Tensor:
-        if sequence.ndim != 5:
+        if sequence.ndim != 5 or sequence.size(1) != 5:
             raise ValueError(f"Expected [N,T,C,H,W] input, got shape {tuple(sequence.shape)}")
         if sequence.size(2) == 1 and self.input_channels == 3:
             sequence = sequence.repeat(1, 1, 3, 1, 1)
@@ -87,31 +74,26 @@ class VideoModelAdapter(nn.Module):
             raise ValueError(
                 f"Expected [N,{self.output_channels},H,W] output, got shape {tuple(output.shape)}"
             )
-        if output.size(-2) < height or output.size(-1) < width:
+        if output.shape[-2:] != (padded_height, padded_width):
             raise ValueError(
-                f"Model output is smaller than input: output={tuple(output.shape[-2:])}, "
-                f"input={(height, width)}"
+                f"Model output size mismatch: output={tuple(output.shape[-2:])}, input={(height, width)}"
             )
         return output[..., :height, :width]
 
 
 def build_bpcnet() -> nn.Module:
     root = _require_repo("bpcnet", "unet.py", "models/FCSTN.py")
-    sys.path.insert(0, str(root))
-    module = _load_module("ipt_bpcnet_unet", root / "unet.py")
+    module = upstream.source(root / "unet.py", {"models.FCSTN": upstream.source(root / "models/FCSTN.py")})
     return module.UNet(in_channels=1, n_classes=1, padding=True)
 
 
 def build_wbtsn_stage1() -> nn.Module:
-    root = _require_repo("wbtsn", "model.py")
-    module = _load_module("ipt_wbtsn_model", root / "model.py")
+    module = upstream.wbtsn()
     return module.UNetWavelet(n_classes=1, padding=True, batch_norm=True, wf=6)
 
 
 def build_wbtsn_stage2(config: dict | None = None):
-    root = _require_repo("wbtsn", "model.py", "train_stage2.py")
-    sys.path.insert(0, str(root))
-    module = _load_module("ipt_wbtsn_stage2", root / "train_stage2.py")
+    module = upstream.wbtsn_stage2()
     config = config or {}
     return (
         module.CorrectionNet(
@@ -130,10 +112,7 @@ def build_edvr(
     reconstruct_blocks: int,
     deformable_groups: int,
 ) -> nn.Module:
-    root = _require_repo("basicsr", "basicsr/archs/edvr_arch.py")
-    sys.path.insert(0, str(root))
-    from basicsr.archs.edvr_arch import EDVR
-
+    EDVR = upstream.edvr_class()
     model = EDVR(
         num_in_ch=1,
         num_out_ch=1,
@@ -160,23 +139,19 @@ def adapt_edvr_grayscale(model: nn.Module, num_features: int) -> nn.Module:
     return model
 
 
-def build_basicvsrpp(frame_count: int, num_features: int, num_blocks: int) -> nn.Module:
+def build_basicvsrpp(
+    frame_count: int, num_features: int, num_blocks: int, spynet=None, backend="torchvision"
+) -> nn.Module:
     if frame_count != 5:
         raise ValueError(f"BasicVSR++ experiment requires five input frames, got {frame_count}")
-    root = _require_repo("basicvsrpp", "mmedit/models/backbones/sr_backbones/basicvsr_pp.py")
-    sys.path.insert(0, str(root))
-    try:
-        from mmedit.models.backbones.sr_backbones.basicvsr_pp import BasicVSRPlusPlus
-    except ImportError as exc:
-        raise RuntimeError(
-            "BasicVSR++ requires its pinned MMEditing dependencies, including a compatible MMCV build"
-        ) from exc
-
+    BasicVSRPlusPlus = upstream.basicvsr_class(backend)
+    if spynet and not Path(spynet).is_file():
+        raise FileNotFoundError(spynet)
     model = BasicVSRPlusPlus(
         mid_channels=num_features,
         num_blocks=num_blocks,
         is_low_res_input=False,
-        spynet_pretrained=None,
+        spynet_pretrained=spynet or None,
         cpu_cache_length=frame_count + 1,
     )
     return VideoModelAdapter(
@@ -202,7 +177,13 @@ def build_model(name: str, config: dict, frame_count: int) -> nn.Module:
             int(config["deformable_groups"]),
         )
     if name == "basicvsrpp":
-        return build_basicvsrpp(frame_count, int(config["num_features"]), int(config["num_blocks"]))
+        return build_basicvsrpp(
+            frame_count,
+            int(config["num_features"]),
+            int(config["num_blocks"]),
+            config.get("spynet_pretrained"),
+            config.get("dcn_backend", "torchvision"),
+        )
     raise ValueError(f"Unsupported baseline model: {name}")
 
 

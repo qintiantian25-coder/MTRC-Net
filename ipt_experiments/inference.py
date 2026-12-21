@@ -1,151 +1,87 @@
-from __future__ import annotations
+"""Predict exactly one image per manifest row using verified best checkpoints."""
 
-import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
-from .data import PairedFrameDataset
+from .data import _read_gray, _to_tensor
 from .models import build_model, build_wbtsn_stage2, image_output
-from .settings import Paths, load_experiment_config
-from .training import _load_checkpoint, _model_state
+from .training import _load_checkpoint, _model_state, sha256
 
 
-def _write_prediction(path: Path, prediction: torch.Tensor) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    image = prediction.detach().float().squeeze().clamp(0, 1).cpu().numpy()
-    image_u8 = np.rint(image * 255.0).astype(np.uint8)
-    if not cv2.imwrite(str(path), image_u8):
-        raise OSError(f"Could not write prediction image: {path}")
+def load_predictor(exp, root, files, device):
+    name = exp["model"]
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    cpu = torch.device("cpu")
+    if name == "trcm":
+        from inference.mtrc_inference import infer_window, load_formal_model
 
+        from .stage3 import verify
 
-def predict_baseline(
-    experiment_id: str,
-    experiment: dict,
-    paths: Paths,
-    checkpoint_path: Path | None = None,
-    split: str = "test",
-    device_name: str | None = None,
-    dataset_root: Path | None = None,
-    severity: str = "general",
-    checkpoint_id: str | None = None,
-) -> Path:
-    runtime = load_experiment_config()["runtime"]
-    device_name = device_name or runtime["device"]
-    if device_name == "auto":
-        device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
-    device = torch.device(device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(f"CUDA device requested but CUDA is unavailable: {device}")
-
-    dataset_root = Path(dataset_root or paths.dataset_root)
-    run_dir = paths.results_root / experiment_id
-    if experiment["model"] == "wbtsn":
-        checkpoint_path = checkpoint_path or run_dir / "stage2" / "best.pt"
-        stage1_path = run_dir / "best.pt"
-        if not checkpoint_path.is_file() or not stage1_path.is_file():
-            raise FileNotFoundError(f"WBTSN requires Stage I and Stage II checkpoints in {run_dir}")
-        model = build_model("wbtsn", experiment, int(load_experiment_config()["frame_count"])).to(device)
-        model.load_state_dict(_model_state(_load_checkpoint(stage1_path, device)))
-        generator, _ = build_wbtsn_stage2(experiment)
-        generator.to(device)
-        stage2 = _load_checkpoint(checkpoint_path, device)
-        generator.load_state_dict(stage2["generator_state_dict"])
-        model.eval()
-        generator.eval()
-    else:
-        checkpoint_path = checkpoint_path or run_dir / "best.pt"
-        if not checkpoint_path.is_file():
-            raise FileNotFoundError(f"Best checkpoint is missing: {checkpoint_path}")
-        sequence = experiment["model"] in {"edvr", "basicvsrpp"}
-        model = build_model(experiment["model"], experiment, int(load_experiment_config()["frame_count"])).to(device)
-        model.load_state_dict(_model_state(_load_checkpoint(checkpoint_path, device)))
-        model.eval()
-
-    from .evaluation import checkpoint_fingerprint, dataset_namespace
-
-    if checkpoint_id is None:
-        checkpoint_id = checkpoint_fingerprint([checkpoint_path])
-    output_root = (
-        paths.results_root / "predictions" / dataset_namespace(dataset_root) / severity
-        / experiment_id / checkpoint_id / split
-    )
-    dataset = PairedFrameDataset(
-        dataset_root,
-        split,
-        frame_count=int(load_experiment_config()["frame_count"]),
-        sequence=experiment["model"] in {"edvr", "basicvsrpp"},
-        minimum_frame_size=256 if experiment["model"] == "basicvsrpp" else 1,
-    )
-    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    with torch.inference_mode():
-        for inputs, _, relative_paths in loader:
-            inputs = inputs.to(device)
-            if experiment["model"] == "wbtsn":
-                smooth = image_output(model(inputs))
-                prediction = smooth + generator(smooth, inputs)
-            else:
-                prediction = image_output(model(inputs))
-            prediction = prediction[0]
-            relative = Path(relative_paths[0])
-            _write_prediction(output_root / relative, prediction)
-    return output_root
-
-
-def predict_trcm(
-    experiment_id: str,
-    paths: Paths,
-    config_path: Path,
-    checkpoint_path: Path,
-    split: str = "test",
-    device_name: str | None = None,
-    dataset_root: Path | None = None,
-    severity: str = "general",
-    checkpoint_id: str | None = None,
-) -> Path:
-    from inference.mtrc_inference import load_formal_model
-
-    runtime = load_experiment_config()["runtime"]
-    device_name = device_name or runtime["device"]
-    if device_name == "auto":
-        device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
-    device = torch.device(device_name)
-    dataset_root = Path(dataset_root or paths.dataset_root)
-    from .evaluation import checkpoint_fingerprint, dataset_namespace
-
-    if checkpoint_id is None:
-        checkpoint_id = checkpoint_fingerprint(
-            [paths.resolve(paths.stage1_checkpoint), checkpoint_path]
+        state = _load_checkpoint(files[-1], cpu)
+        if state.get("variant") != exp["variant"]:
+            raise ValueError("TRCM checkpoint variant mismatch")
+        del state
+        cfg, model = load_formal_model(
+            str(root / "inference.cfg"), str(files[-1]), expect_sha=sha256(files[-1]), device=str(device)
         )
-    config, model = load_formal_model(
-        str(config_path),
-        str(checkpoint_path),
-        expect_sha=None,
-        device=str(device),
-    )
-    dataset = PairedFrameDataset(
-        dataset_root,
-        split,
-        frame_count=int(load_experiment_config()["frame_count"]),
-        sequence=True,
-    )
-    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    output_root = (
-        paths.results_root / "predictions" / dataset_namespace(dataset_root) / severity
-        / experiment_id / checkpoint_id / split
-    )
-    with torch.inference_mode():
-        for frames, _, relative_paths in loader:
-            model_input = frames.transpose(1, 2).to(device)
-            output = model(model_input)
-            if isinstance(output, dict):
-                prediction = output.get("Y_final", output.get("output"))
-                if prediction is None:
-                    raise ValueError(f"MTRC inference returned no final image: {sorted(output)}")
-            else:
-                prediction = output[0] if isinstance(output, (tuple, list)) else output
-            _write_prediction(output_root / Path(relative_paths[0]), prediction[0])
-    return output_root
+        verify(model, cfg, exp["variant"])
+
+        def predict(frames):
+            out = infer_window(model, frames.transpose(1, 2), "original_fp32", cfg)
+            if not torch.equal(out["Y_final"], (out["Y_Res"] + out["M_b"] * out["delta_T"]).clamp(0, 1)):
+                raise RuntimeError("Stage-3 fusion mismatch")
+            return out["Y_final"]
+
+        return predict
+
+    model = build_model(name, exp, 5).to(device)
+    model.load_state_dict(_model_state(_load_checkpoint(files[0], cpu)))
+    model.eval()
+    if name == "wbtsn":
+        generator, _ = build_wbtsn_stage2(exp)
+        generator.load_state_dict(_load_checkpoint(files[-1], cpu)["generator_state_dict"])
+        generator.to(device).eval()
+
+        def corrected(inputs):
+            base = image_output(model(inputs))
+            return base + generator(base, inputs)
+
+        return corrected
+    return lambda inputs: image_output(model(inputs))
+
+
+@torch.inference_mode()
+def predict(exp, root, files, rows, out, device_name):
+    if device_name in ("auto", None):
+        device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device_name)
+    predictor = load_predictor(exp, root, files, device)
+    temporal = exp["model"] in ("edvr", "basicvsrpp", "trcm")
+    for row in rows:
+
+        def read(key):
+            return _to_tensor(_read_gray(Path(row[key])))
+
+        if temporal:
+            frames = torch.stack(
+                [read(key) for key in ("previous_2", "previous_1", "input_path", "next_1", "next_2")]
+            )
+        else:
+            frames = read("input_path")
+        prediction = predictor(frames.unsqueeze(0).to(device))
+        if prediction.shape != (1, 1, *frames.shape[-2:]) or not torch.isfinite(prediction).all():
+            raise ValueError(f"Invalid prediction {prediction.shape} for {row['image']}")
+        image = prediction[0, 0].float().clamp(0, 1).cpu().numpy()
+        path = out / "predictions" / row["image"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(path), np.rint(image * 255).astype(np.uint8)):
+            raise OSError(path)
+        if row["severity"].startswith("Q"):
+            raw = out / "float" / (row["image"] + ".npy")
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            np.save(raw, image)
+    return out / "predictions"

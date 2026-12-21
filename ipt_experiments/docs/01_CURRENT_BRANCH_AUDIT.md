@@ -1,0 +1,25 @@
+# 接管审计
+
+2026-12-21 本地独立 worktree，分支 `ipt-supplementary-experiments`。接管点 `9d89447340247dadf4a580796a8d94c41dc75221`，正式基线 `aa713f6188fb516f3ea5d277ba708c8cc7a33916`。接管时工作区干净，四个 gitlink 与 [固定版本](THIRD_PARTY_PINS.md) 相符。未修改正式工作区、远端、服务器或既有结果。只读下载 README 指向的公开发布包供本地检查。可用 `git show 9d89447:ipt_experiments/runner.py` 等查看修复前证据。
+
+## 沿执行链核查
+
+|接管时证据|后果与处理|
+|---|---|
+|`runner.run_trcm` 直接运行 `training.main_semantic_stage2_mgtrc`，无 `--train`，该入口未安装 BlockV1 trainer|改走 `main.py --train` → `training/main_blockv1.py` → 正式构造、加载、训练和验证方法。消融专用循环在加载后接入，拒绝空批次、空验证、无更新和非有限指标|
+|`training/train_semantic_stage2.py` 优化后无条件 clamp 冻结的 blind_res_scale_param|在消融中跳过该写操作，审计七个训练组、优化器、前后参数 SHA256。完整模型路径保留|
+|`training/train.py`、`train_semantic_stage2.py` 的保存字段缺少 best_blockv1_trc，原循环在验证前写 latest，最佳落盘异常被吞|消融在验证之后原子写 latest，记录最佳轮次、损失、随机状态与变体，恢复时核对。最佳保存失败上抛。检查最新轮次、步数、优化器和最佳文件再完成|
+|`evaluation.evaluate_experiment` 可以回退到无标签 best、latest，`inference/mtrc_inference.py` 两条快速通道硬编码 dense 差分|强制指定正式最佳文件和 original_fp32。单独 inference.cfg 保留初始权重。加载后核对实际采样和差分标志，检查最终融合|
+|`models._load_module`、BPCNet、WBTSN 修改全局搜索路径和模块缓存|用局部导入绑定读固定源文件，测试 MTRC 与上游同进程导入。上游 Wave 的 FCSTN.forward 原样返回输入，保留该固定版本行为|
+|WBTSN 读取不存在的 batch_size，Stage I 写根目录、Stage II 读 stage1，runtime 缺 frame_count，stage 关键字重复，阶段指标被覆盖|修正两个阶段的字段、目录、状态和依赖。冻结基础网络，校验 Stage I 哈希，恢复 G/D 双优化器。恢复两种小波模型上游按 batch 余弦学习率|
+|CUDA 恢复 RNG 张量可能位于错误设备，原验证偷偷缩放输出|从 CPU 反序列化受信任的训练状态，拒绝验证尺寸错误。旧版依赖和硬编码 cuda 默认卡的问题见模型说明|
+|仅有 dataset_root，四档执行 val，单帧与视频中心集合不同，正式加载器可用零图替代缺失 GT|训练根、测试根和共享 GT 分离，训练前检查 Stage-3 文件，测试统一五帧 manifest，拒绝缺帧、重复、错误对应和覆盖不全|
+|原评价仅用量化图，盲元 PSNR 被区域字段覆盖，General 未排除无限逐图 PSNR|General 对齐 evaluate.py，Block 保存并评价浮点图。Boundary 复核后保留。详见评价协议|
+|调度初次忙即失败，按一套默认数据评价，状态目录冲突，只有索引和按序列聚合|按训练集、变体和运行编号调度，GPU 忙等待，失败隔离，逐目标记录评价，按实测输出表格，Table IX 比对逐图 ID 与像素数|
+|安装脚本无限制升级，mmcv-full 上限过宽，旧全包导入有无关依赖|隔离 .venv-ipt，固定版本，实际验证 torchvision DCNv2 路径。调度子进程显式设 GNU 线程层修复本机 MKL/libgomp 冲突|
+
+## 保留与风险
+
+- 复核 `models/stage3_trcm.py` 的时间优先槽位、几何掩码与残差构造，两种消融数学实现保留。默认网络、stage3.cfg、正式损失公式和第三方文件未改。
+- 阶段切换遵循正式加载顺序。stage3_init 内的 model_D 会覆盖先读入的 Stage I 参数，冻结校验从完成加载后开始。不能把 stage2_model.pt 当作历史 Spatial Res。
+- 本机 CUDA 验证包括合成数据全流程、公开发布包清单与真实初始化。8 GB 本机在真实 512×640 Stage-3 验证时出现 OOM，修正了原生异常堆栈超过 30 行导致的 OOM 误报。服务器必须在原始分辨率复测。证据和缺口见 05、06。随机恢复到 epoch 边界，多 worker 预取及 CUDA 非确定算子不保证逐位重放。

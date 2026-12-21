@@ -65,6 +65,10 @@ def train(config):
         else:
             last_epoch = 0
 
+    if getattr(config, 'ablation_mode', 'full') in ('point_sampling', 'without_explicit_differences'):
+        from ipt_experiments.stage3 import fit
+        return fit(trainer, train_dataloader, val_dataloader, train_log, val_log, last_epoch)
+
     for epoch in range(last_epoch, config.num_epochs):
         train_log.write(f'========= Epoch {epoch + 1} of {config.num_epochs} =========')
         try:

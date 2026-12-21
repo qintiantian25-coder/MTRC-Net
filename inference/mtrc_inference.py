@@ -336,6 +336,8 @@ def resolve_precision_mode(mode, model=None, device=None):
             return 'original_fp32', (
                 f'precision_mode={mode} requires MTRCNet TRCM modules; '
                 'falling back to original_fp32')
+        if (rn.fdf_trc.sampling_mode != 'dense' or not rn.fdf_trc.explicit_differences):
+            return 'original_fp32', 'TRCM ablations require original_fp32'
         if device is None:
             try:
                 device = next(model.parameters()).device

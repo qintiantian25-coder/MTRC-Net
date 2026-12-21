@@ -1,4 +1,6 @@
-openmim>=0.3.9
-lmdb>=1.4
-addict>=2.4
-yapf>=0.40
+# Pure-Python mmcv for its CNN utilities. DCNv2 uses torchvision in this profile.
+mmcv==1.5.3
+addict==2.4.0
+yapf==0.43.0
+PyYAML==6.0.3
+packaging==25.0

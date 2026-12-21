@@ -32,8 +32,13 @@ def test_exp05_and_exp06_training_settings_are_isolated_and_resume_correctly(tmp
     experiments = load_experiment_config()["experiments"]
 
     exp05 = _read_config(
-        _trcm_config("exp05_trcm_point_sampling", experiments["exp05_trcm_point_sampling"],
-                     paths, resume=False, gpu="cuda:0")
+        _trcm_config(
+            "exp05_trcm_point_sampling",
+            experiments["exp05_trcm_point_sampling"],
+            paths,
+            resume=False,
+            gpu="cuda:0",
+        )
     )
     assert exp05["resume_mode"] == "finetune"
     assert exp05["resume_from"] == str(paths.trcm_init_checkpoint)
@@ -42,20 +47,41 @@ def test_exp05_and_exp06_training_settings_are_isolated_and_resume_correctly(tmp
     assert exp05.getboolean("trcm_explicit_differences")
 
     exp06 = _read_config(
-        _trcm_config("exp06_trcm_without_explicit_differences",
-                     experiments["exp06_trcm_without_explicit_differences"],
-                     paths, resume=False, gpu="cuda:0")
+        _trcm_config(
+            "exp06_trcm_without_explicit_differences",
+            experiments["exp06_trcm_without_explicit_differences"],
+            paths,
+            resume=False,
+            gpu="cuda:0",
+        )
     )
     assert exp06["trcm_sampling_mode"] == "dense"
     assert not exp06.getboolean("trcm_explicit_differences")
     assert exp06["ablation_mode"] == "without_explicit_differences"
 
-    latest = paths.results_root / "exp05_trcm_point_sampling" / "model_stage2" / "latest.pt"
+    latest = paths.run(experiments["exp05_trcm_point_sampling"]) / "model_stage2" / "latest.pt"
     latest.parent.mkdir(parents=True)
     latest.touch()
     resumed = _read_config(
-        _trcm_config("exp05_trcm_point_sampling", experiments["exp05_trcm_point_sampling"],
-                     paths, resume=True, gpu="cuda:0")
+        _trcm_config(
+            "exp05_trcm_point_sampling",
+            experiments["exp05_trcm_point_sampling"],
+            paths,
+            resume=True,
+            gpu="cuda:0",
+        )
     )
     assert resumed["resume_mode"] == "resume"
     assert resumed["resume_from"] == str(latest)
+
+
+def test_cuda_oom_before_native_backtrace_is_reported_only_for_current_launch(tmp_path):
+    from ipt_experiments.runner import _last_log_lines
+
+    log = tmp_path / "training.log"
+    log.write_text("CUDA error: out of memory\n" + "native stack frame\n" * 90)
+    offset = log.stat().st_size
+    with log.open("a") as stream:
+        stream.write("different error\n")
+    assert "out of memory" in _last_log_lines(log).lower()
+    assert "out of memory" not in _last_log_lines(log, offset=offset).lower()
