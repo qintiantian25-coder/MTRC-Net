@@ -52,6 +52,20 @@ branch/SHA, dependency/operator smoke status, enabled experiment/epoch plan,
 and observed/estimated duration inputs. Do not promise a total run duration
 until the server has measured an epoch on its actual dataset and GPU.
 
+The smoke command covers BPCNet, WBTSN Stage I/II and both video adapters.
+If a video extension fails, isolate its error without blocking independent
+experiments:
+
+```bash
+MTRC_IPT_PROFILE=server .venv/bin/python -m ipt_experiments.cli smoke \
+  --gpu cuda:0 --components edvr basicvsrpp
+```
+
+Exp05 must report 1x1 point sampling with four center candidates at original
+slots 4, 13, 22 and 31; all other candidate feature/geometry slots are zero.
+Exp06 must retain all 36 candidates and use `V * G` instead of
+`(V - Y_Res) * G`. Do not change global sampling settings to implement Exp05.
+
 ## Approved launch
 
 After explicit confirmation only:
@@ -91,8 +105,38 @@ MTRC_IPT_PROFILE=server .venv/bin/python -m ipt_experiments.cli evaluate \
   --experiment exp01_bpcnet --gpu cuda:0
 ```
 
-Prediction PNGs, per-image full-precision CSV, paper-format sequence CSV,
-Markdown, and table templates are saved under `/root/Qtt/MTRC-IPT-Results`.
-Do not compare unconfigured template rows or fill them with expected results.
-Table IX stays `SERVER_ONLY` until its sequence-motion grouping and gain
-definition have been supplied.
+Run the formal Q-severity evaluation for each requested experiment:
+
+```bash
+MTRC_IPT_PROFILE=server .venv/bin/python -m ipt_experiments.cli evaluate-severities \
+  --experiment exp01_bpcnet --root /root/Qtt/MTRC-Net/data_block_v1
+```
+
+The command evaluates Q06/Q12/Q18/Q30 and requires exactly 461 complete
+center frames in each severity. It uses `val_blur`, `val_sharp`, and `val_mask`
+under each Q directory. Prediction/evaluation paths are separated by dataset,
+severity, experiment, checkpoint and split under
+`/root/Qtt/MTRC-IPT-Results/`. Each evaluation writes image-level
+`full_precision.csv`, paper-format sequence/global averages with blind
+OR@5/10/20, and `pooled_metrics.csv`. The pooled file reports PSNR for Full,
+Blind, Interior, Depth 2–4, Depth 4–6, Depth >=6 and Boundary. Region/depth
+partitioning calls the formal MTRC `blind_region_gate_np` implementation.
+
+Run the result index after evaluations:
+
+```bash
+MTRC_IPT_PROFILE=server .venv/bin/python -m ipt_experiments.cli results-index
+```
+
+The index contains completed measurements only. The repository does not
+provide a mapping from the Table I/II/IV/V/VIII slots to experiment,
+severity and metric, so it cannot produce those paper-layout tables without
+that mapping. Do not create placeholder rows or fill expected values. Table
+VII requires no new experiment.
+
+Table IX remains blocked until the official `sequence,motion_group` manifest
+and evaluation CSVs for all five methods are available. It pools
+Full/Blind/Interior/Depth >=6 PSNR by group and computes gains relative to
+Spatial Res. The CLI rejects missing methods and incomplete/extra sequences.
+The R5/R10/R20/R30/R50/LocalStd no-GT metrics remain blocked because their
+formulas and LocalStd window are not specified; do not estimate them.

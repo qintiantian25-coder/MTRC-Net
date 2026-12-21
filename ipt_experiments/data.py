@@ -60,12 +60,14 @@ class PairedFrameDataset(Dataset):
         patch_size: int = 0,
         frame_count: int = 5,
         sequence: bool = False,
+        minimum_frame_size: int = 1,
     ) -> None:
         self.root = Path(data_root)
         self.split = split
         self.patch_size = int(patch_size) if split == "train" else 0
         self.frame_count = int(frame_count)
         self.sequence = sequence
+        self.minimum_frame_size = int(minimum_frame_size)
         if self.sequence and (self.frame_count < 1 or self.frame_count % 2 == 0):
             raise ValueError(f"Sequence frame_count must be a positive odd number, got {self.frame_count}")
         self.blur_root = self.root / f"{split}_blur"
@@ -93,12 +95,15 @@ class PairedFrameDataset(Dataset):
             radius = self.frame_count // 2
             for name, pairs in sorted(self.sequences.items()):
                 pairs.sort(key=lambda pair: _natural_key(pair[0].name))
-                for center in range(len(pairs)):
-                    indices = [
-                        min(len(pairs) - 1, max(0, center + offset))
-                        for offset in range(-radius, radius + 1)
-                    ]
-                    self.sequence_windows.append((name, center, [pairs[i] for i in indices]))
+                for start in range(max(0, len(pairs) - self.frame_count + 1)):
+                    center = start + radius
+                    self.sequence_windows.append(
+                        (name, center, pairs[start:start + self.frame_count])
+                    )
+            if not self.sequence_windows:
+                raise ValueError(
+                    f"No complete {self.frame_count}-frame temporal windows found under {self.blur_root}"
+                )
         else:
             self.sequence_windows = []
 
@@ -109,6 +114,11 @@ class PairedFrameDataset(Dataset):
         if any(image.shape != target.shape for image in inputs):
             raise ValueError(
                 f"Paired sequence/input/target shapes differ: {[image.shape for image in inputs]} vs {target.shape}"
+            )
+        if min(target.shape) < self.minimum_frame_size:
+            raise ValueError(
+                f"Frames must be at least {self.minimum_frame_size}x{self.minimum_frame_size}; "
+                f"got {target.shape}"
             )
         if not self.patch_size:
             return inputs, target

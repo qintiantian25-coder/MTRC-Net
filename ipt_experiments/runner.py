@@ -28,8 +28,12 @@ def _trcm_config(
     run_dir = paths.results_root / experiment_id
     stage2_dir = run_dir / "model_stage2"
     latest = stage2_dir / "latest.pt"
-    initial = paths.resolve(paths.trcm_init_checkpoint)
-    if resume and latest.is_file():
+    initial_checkpoint_key = str(experiment.get("initial_checkpoint_key", "trcm_init_checkpoint"))
+    initial = paths.resolve(getattr(paths, initial_checkpoint_key))
+    stage1_checkpoint_key = str(experiment.get("stage1_checkpoint_key", "stage1_checkpoint"))
+    stage1_checkpoint = paths.resolve(getattr(paths, stage1_checkpoint_key))
+    resume_latest = resume and latest.is_file()
+    if resume_latest:
         resume_from = latest
     else:
         resume_from = initial
@@ -37,11 +41,12 @@ def _trcm_config(
     training = config["training"]
     training["dataset_path"] = str(paths.resolve(paths.dataset_root))
     training["save_dir"] = str(run_dir)
-    training["stage1_pretrained_checkpoint"] = str(paths.resolve(paths.stage1_checkpoint))
-    training["stage1_pretrained_dir"] = str(paths.resolve(paths.stage1_checkpoint).parent)
+    training["stage1_pretrained_checkpoint"] = str(stage1_checkpoint)
+    training["stage1_pretrained_dir"] = str(stage1_checkpoint.parent)
     training["resume_from"] = str(resume_from)
-    training["resume_mode"] = "finetune"
+    training["resume_mode"] = "resume" if resume_latest else "finetune"
     training["finetuning"] = "True"
+    training["lr"] = str(experiment["learning_rate"])
     training["num_epochs"] = str(experiment["epochs"])
     training["batch_size"] = str(experiment["batch_size"])
     training["patch_size"] = str(experiment["patch_size"])

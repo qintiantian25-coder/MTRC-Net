@@ -12,7 +12,7 @@ from pathlib import Path
 from .evaluation import evaluate_experiment
 from .runner import run_experiment
 from .settings import Paths, WORKSPACE_ROOT, load_experiment_config
-from .tables import generate_table_templates
+from .tables import write_measured_evaluation_index
 
 
 def gpu_inventory() -> list[dict[str, int]]:
@@ -220,7 +220,7 @@ def launch_all(paths: Paths, strict: bool = True) -> int:
             status.update({"evaluation_state": "failed", "evaluation_error": str(exc)})
             status_path.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
             print(f"EVALUATION FAILED {experiment_id}: {exc}")
-    generate_table_templates(paths)
+    write_measured_evaluation_index(paths)
     if failed or eval_errors:
         print(f"Training failures: {failed}; evaluation failures: {eval_errors}")
         return 1

@@ -56,28 +56,15 @@ def unfold_taps(v, ks):
 
 
 def point_sample_taps(v, ks):
-    """Gather replicated-border spatial taps from explicit pixel coordinates."""
+    """Keep only each frame's (0, 0) tap in the original flattened slot layout."""
+    if ks < 1 or ks % 2 == 0:
+        raise ValueError(f'ks must be a positive odd integer, got {ks}')
     b, c, t, h, w = v.shape
-    flat = rearrange(v, 'b c t h w -> (b t) c h w')
-    yy, xx = torch.meshgrid(
-        torch.arange(h, device=v.device, dtype=v.dtype),
-        torch.arange(w, device=v.device, dtype=v.dtype),
-        indexing='ij',
-    )
-    radius = ks // 2
-    sampled_taps = []
-    for dy in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-            sample_x, sample_y = xx + dx, yy + dy
-            norm_x = sample_x.mul(2.0 / max(w - 1, 1)).sub(1.0) if w > 1 else torch.zeros_like(sample_x)
-            norm_y = sample_y.mul(2.0 / max(h - 1, 1)).sub(1.0) if h > 1 else torch.zeros_like(sample_y)
-            grid = torch.stack((norm_x, norm_y), dim=-1).expand(b * t, h, w, 2)
-            sampled_taps.append(
-                F.grid_sample(flat, grid, mode='nearest', padding_mode='border', align_corners=True)
-                    .reshape(b, t, c, h, w)
-            )
-    taps = torch.stack(sampled_taps, dim=-1)
-    return rearrange(taps, 'b t c h w k -> b c h w (t k)')
+    center_slot = (ks * ks) // 2
+    center = rearrange(v, 'b c t h w -> b c h w t')
+    slots = [center if index == center_slot else torch.zeros_like(center)
+             for index in range(ks * ks)]
+    return rearrange(torch.stack(slots, dim=-1), 'b c h w t k -> b c h w (t k)')
 
 
 def compose_trcm_features(neighbors, residual, geometry, explicit_differences=True):

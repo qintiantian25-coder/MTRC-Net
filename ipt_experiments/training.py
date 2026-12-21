@@ -190,11 +190,16 @@ def _make_payload(
     epoch: int,
     step: int,
     best_mae: float,
+    experiment_config: dict[str, Any],
+    scheduler: Any = None,
 ) -> dict[str, Any]:
     return {
+        "checkpoint_version": 1,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scaler_state_dict": scaler.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+        "experiment_config": experiment_config,
         "epoch": epoch,
         "global_step": step,
         "best_val_mae": best_mae,
@@ -266,6 +271,8 @@ def _train_wbtsn_stage2(
 
     if runtime["resume"] and last_path.is_file():
         state = _load_checkpoint(last_path, device)
+        if state.get("experiment_config") not in (None, experiment):
+            raise ValueError(f"WBTSN Stage II checkpoint configuration differs from {experiment_id}")
         generator.load_state_dict(state["generator_state_dict"])
         discriminator.load_state_dict(state["discriminator_state_dict"])
         g_optimizer.load_state_dict(state["g_optimizer_state_dict"])
@@ -277,10 +284,13 @@ def _train_wbtsn_stage2(
 
     def save_stage2(epoch: int):
         state = {
+            "checkpoint_version": 1,
             "generator_state_dict": generator.state_dict(),
             "discriminator_state_dict": discriminator.state_dict(),
             "g_optimizer_state_dict": g_optimizer.state_dict(),
             "d_optimizer_state_dict": d_optimizer.state_dict(),
+            "scheduler_state_dict": None,
+            "experiment_config": experiment,
             "epoch": epoch,
             "global_step": global_step,
             "best_val_mae": best_mae,
@@ -430,19 +440,40 @@ def run_baseline(
 
     try:
         train_set = PairedFrameDataset(
-            data_root, "train", int(config["patch_size"]), frame_count, sequence=sequence
+            data_root,
+            "train",
+            int(config["patch_size"]),
+            frame_count,
+            sequence=sequence,
+            minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
         )
-        val_set = PairedFrameDataset(data_root, "val", frame_count=frame_count, sequence=sequence)
+        val_set = PairedFrameDataset(
+            data_root,
+            "val",
+            frame_count=frame_count,
+            sequence=sequence,
+            minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
+        )
         train_loader = _loader(train_set, int(config["batch_size"]), int(runtime["workers"]), True)
         val_loader = _loader(val_set, 1, int(runtime["workers"]), False)
         model = build_model(model_name, config, frame_count).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=float(config["learning_rate"]))
+        learning_rate = float(
+            config["learning_rate"] if "learning_rate" in config else config["learning_rate_stage1"]
+        )
+        optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
         scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
         last_path, best_path = run_dir / "last.pt", run_dir / "best.pt"
         best_mae, start_epoch, global_step = float("inf"), 0, 0
 
         if runtime["resume"] and last_path.is_file():
             state = _load_checkpoint(last_path, device)
+            if state.get("experiment_config") not in (None, config):
+                raise ValueError(f"Checkpoint configuration differs from {experiment_id}")
+            scheduler_state = state.get("scheduler_state_dict")
+            if scheduler_state is not None:
+                raise ValueError(
+                    f"{experiment_id} checkpoint has a scheduler but this experiment has none configured"
+                )
             model.load_state_dict(_model_state(state))
             optimizer.load_state_dict(state["optimizer_state_dict"])
             scaler.load_state_dict(state.get("scaler_state_dict", {}))
@@ -451,7 +482,7 @@ def run_baseline(
             best_mae = float(state["best_val_mae"])
             _restore_rng(state)
 
-        epochs = int(config["epochs"])
+        epochs = int(config["epochs"] if "epochs" in config else config["epochs_stage1"])
         _set_status(
             status_path,
             experiment_id=experiment_id,
@@ -516,12 +547,15 @@ def run_baseline(
                 "train_loss": float(np.mean(train_losses)),
                 **val_metrics,
                 "epoch_seconds": epoch_seconds,
+                "learning_rate": float(optimizer.param_groups[0]["lr"]),
             }
             _append_epoch_csv(run_dir / "epochs.csv", record)
             is_best = val_metrics["val_mae"] < best_mae
             if is_best:
                 best_mae = val_metrics["val_mae"]
-            payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae)
+            payload = _make_payload(
+                model, optimizer, scaler, epoch, global_step, best_mae, config
+            )
             _save_checkpoint(last_path, payload)
             if is_best:
                 _save_checkpoint(best_path, payload)
@@ -546,7 +580,11 @@ def run_baseline(
             last_path = run_dir / "stage2" / "last.pt"
             stage2_status = json.loads(status_path.read_text(encoding="utf-8"))
             best_mae = float(stage2_status.get("best_val_mae", best_mae))
-        total_epochs = int(config["epochs_stage2"] if model_name == "wbtsn" else config["epochs"])
+        total_epochs = int(
+            config["epochs_stage2"]
+            if model_name == "wbtsn"
+            else (config["epochs"] if "epochs" in config else config["epochs_stage1"])
+        )
         _set_status(
             status_path,
             experiment_id=experiment_id,

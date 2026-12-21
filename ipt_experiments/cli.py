@@ -6,18 +6,18 @@ import sys
 import traceback
 from pathlib import Path
 
-from .evaluation import evaluate_experiment
+from .evaluation import evaluate_experiment, evaluate_severities
 from .runner import run_experiment
 from .scheduler import build_plan, dry_run, launch_all
 from .settings import load_experiment_config, load_paths
-from .tables import evaluate_table_ix, generate_table_templates
+from .tables import evaluate_table_ix, write_measured_evaluation_index
 
 
 def _smoke(gpu: str | None = None, components: list[str] | None = None) -> None:
     import torch
     import torch.nn.functional as F
 
-    from models.stage3_trcm import point_sample_taps, unfold_taps
+    from models.stage3_trcm import neighbor_slots, point_sample_taps, unfold_taps
     from .models import (
         build_basicvsrpp,
         build_bpcnet,
@@ -35,15 +35,28 @@ def _smoke(gpu: str | None = None, components: list[str] | None = None) -> None:
     print(f"Smoke device: {device}")
 
     taps = torch.randn(2, 1, 5, 9, 11, device=device, requires_grad=True)
-    torch.testing.assert_close(point_sample_taps(taps, 3), unfold_taps(taps, 3), rtol=0, atol=1e-6)
-    point_sample_taps(taps, 3).sum().backward()
-    print("TRCM point-sampling output and gradients: OK")
+    sparse = point_sample_taps(taps, 3)
+    dense = unfold_taps(taps, 3)
+    neighbor_indices, _, _ = neighbor_slots(5, 3)
+    sparse_neighbors = sparse.index_select(
+        -1, torch.tensor(neighbor_indices, device=device)
+    )
+    dense_neighbors = dense.index_select(
+        -1, torch.tensor(neighbor_indices, device=device)
+    )
+    center_indices = torch.tensor((4, 13, 22, 31), device=device)
+    torch.testing.assert_close(sparse_neighbors.index_select(-1, center_indices),
+                               dense_neighbors.index_select(-1, center_indices))
+    sparse.sum().backward()
+    if taps.grad is None or not torch.isfinite(taps.grad).all():
+        raise AssertionError("TRCM point-sampling backward failed")
+    print("TRCM 1x1 point sampling and gradients: OK")
 
     cases = [
         ("bpcnet", "BPCNet", build_bpcnet, (1, 1, 128, 128), (1, 1, 128, 128)),
         ("wbtsn", "WBTSN Stage I", build_wbtsn_stage1, (1, 1, 128, 128), (1, 1, 128, 128)),
-        ("edvr", "EDVR", lambda: build_edvr(5, 8, 1, 1), (1, 5, 1, 64, 64), (1, 1, 64, 64)),
-        ("basicvsrpp", "BasicVSR++", lambda: build_basicvsrpp(5, 8, 1), (1, 5, 1, 64, 64), (1, 1, 64, 64)),
+        ("edvr", "EDVR", lambda: build_edvr(5, 32, 5, 10, 4), (1, 5, 1, 128, 128), (1, 1, 128, 128)),
+        ("basicvsrpp", "BasicVSR++", lambda: build_basicvsrpp(5, 32, 7), (1, 5, 1, 256, 256), (1, 1, 256, 256)),
     ]
     selected = set(components or ("bpcnet", "wbtsn", "wbtsn_stage2", "edvr", "basicvsrpp"))
     for component, label, factory, input_shape, output_shape in cases:
@@ -178,17 +191,28 @@ def main(argv: list[str] | None = None) -> int:
     eval_parser.add_argument("--experiment", required=True)
     eval_parser.add_argument("--gpu", default=None)
     eval_parser.add_argument("--split", default="test", choices=("val", "test"))
+    eval_parser.add_argument("--dataset-root", type=Path)
+    eval_parser.add_argument("--severity", default="general")
+    eval_parser.add_argument("--expected-samples", type=int)
+    severity_parser = commands.add_parser(
+        "evaluate-severities", help="Evaluate one model on the formal Q06/Q12/Q18/Q30 sets"
+    )
+    severity_parser.add_argument("--experiment", required=True)
+    severity_parser.add_argument("--root", required=True, type=Path)
+    severity_parser.add_argument("--gpu", default=None)
+    severity_parser.add_argument("--severities", nargs="+", default=("Q06", "Q12", "Q18", "Q30"))
     status_parser = commands.add_parser("status", help="Show latest status for jobs")
     status_parser.add_argument("--experiment")
     monitor_parser = commands.add_parser("monitor", help="Show concise logs, ETA, disk, and GPU state")
     launch_parser = commands.add_parser("launch", help="Schedule all jobs across available GPUs")
     launch_parser.add_argument("--strict", action="store_true", default=True)
-    commands.add_parser("table-templates", help="Write requested table slots without fabricated values")
-    table_ix_parser = commands.add_parser("table-ix", help="Aggregate measured metrics by a sequence-motion manifest")
-    table_ix_parser.add_argument("--baseline", required=True)
-    table_ix_parser.add_argument("--target", action="append", required=True)
-    table_ix_parser.add_argument("--metric", default="blind_mae")
-    table_ix_parser.add_argument("--manifest", type=Path)
+    commands.add_parser("results-index", help="Index completed measured evaluations")
+    table_ix_parser = commands.add_parser(
+        "table-ix", help="Aggregate measured PSNR by a sequence-motion manifest"
+    )
+    table_ix_parser.add_argument("--manifest", required=True, type=Path)
+    table_ix_parser.add_argument("--method", action="append", required=True, metavar="NAME=CSV")
+    table_ix_parser.add_argument("--baseline", default="spatial_res")
 
     args = parser.parse_args(argv)
     try:
@@ -215,9 +239,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "evaluate":
             experiment = load_experiment_config()["experiments"][args.experiment]
             result = evaluate_experiment(
-                args.experiment, experiment, paths, split=args.split, device_name=args.gpu
+                args.experiment,
+                experiment,
+                paths,
+                split=args.split,
+                device_name=args.gpu,
+                dataset_root=args.dataset_root,
+                severity=args.severity,
+                expected_samples=args.expected_samples,
             )
             print(json.dumps({key: str(value) for key, value in result.items()}, indent=2))
+            return 0
+        if args.command == "evaluate-severities":
+            experiment = load_experiment_config()["experiments"][args.experiment]
+            result = evaluate_severities(
+                args.experiment, experiment, paths, args.root,
+                severities=tuple(args.severities), device_name=args.gpu
+            )
+            print(json.dumps({
+                severity: {key: str(path) for key, path in outputs.items()}
+                for severity, outputs in result.items()
+            }, indent=2))
             return 0
         if args.command == "status":
             _status(paths, args.experiment)
@@ -227,16 +269,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "launch":
             return launch_all(paths, strict=args.strict)
-        if args.command == "table-templates":
-            print(generate_table_templates(paths))
+        if args.command == "results-index":
+            print(write_measured_evaluation_index(paths))
             return 0
         if args.command == "table-ix":
+            method_csvs = {}
+            for entry in args.method:
+                method, separator, csv_path = entry.partition("=")
+                if not separator or not method or not csv_path:
+                    raise ValueError(f"Expected --method NAME=CSV, got {entry!r}")
+                if method in method_csvs:
+                    raise ValueError(f"Duplicate --method {method!r}")
+                method_csvs[method] = Path(csv_path)
             output = evaluate_table_ix(
                 paths,
-                baseline_experiment=args.baseline,
-                target_experiments=args.target,
-                metric=args.metric,
                 motion_manifest=args.manifest,
+                method_csvs=method_csvs,
+                baseline_method=args.baseline,
             )
             print(output)
             return 0

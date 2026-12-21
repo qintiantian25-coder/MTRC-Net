@@ -29,6 +29,9 @@ def predict_baseline(
     checkpoint_path: Path | None = None,
     split: str = "test",
     device_name: str | None = None,
+    dataset_root: Path | None = None,
+    severity: str = "general",
+    checkpoint_id: str | None = None,
 ) -> Path:
     runtime = load_experiment_config()["runtime"]
     device_name = device_name or runtime["device"]
@@ -38,6 +41,7 @@ def predict_baseline(
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device requested but CUDA is unavailable: {device}")
 
+    dataset_root = Path(dataset_root or paths.dataset_root)
     run_dir = paths.results_root / experiment_id
     if experiment["model"] == "wbtsn":
         checkpoint_path = checkpoint_path or run_dir / "stage2" / "best.pt"
@@ -61,14 +65,22 @@ def predict_baseline(
         model.load_state_dict(_model_state(_load_checkpoint(checkpoint_path, device)))
         model.eval()
 
+    from .evaluation import checkpoint_fingerprint, dataset_namespace
+
+    if checkpoint_id is None:
+        checkpoint_id = checkpoint_fingerprint([checkpoint_path])
+    output_root = (
+        paths.results_root / "predictions" / dataset_namespace(dataset_root) / severity
+        / experiment_id / checkpoint_id / split
+    )
     dataset = PairedFrameDataset(
-        paths.dataset_root,
+        dataset_root,
         split,
         frame_count=int(load_experiment_config()["frame_count"]),
         sequence=experiment["model"] in {"edvr", "basicvsrpp"},
+        minimum_frame_size=256 if experiment["model"] == "basicvsrpp" else 1,
     )
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    output_root = paths.results_root / "predictions" / experiment_id / split
     with torch.inference_mode():
         for inputs, _, relative_paths in loader:
             inputs = inputs.to(device)
@@ -90,6 +102,9 @@ def predict_trcm(
     checkpoint_path: Path,
     split: str = "test",
     device_name: str | None = None,
+    dataset_root: Path | None = None,
+    severity: str = "general",
+    checkpoint_id: str | None = None,
 ) -> Path:
     from inference.mtrc_inference import load_formal_model
 
@@ -98,6 +113,13 @@ def predict_trcm(
     if device_name == "auto":
         device_name = "cuda:0" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
+    dataset_root = Path(dataset_root or paths.dataset_root)
+    from .evaluation import checkpoint_fingerprint, dataset_namespace
+
+    if checkpoint_id is None:
+        checkpoint_id = checkpoint_fingerprint(
+            [paths.resolve(paths.stage1_checkpoint), checkpoint_path]
+        )
     config, model = load_formal_model(
         str(config_path),
         str(checkpoint_path),
@@ -105,13 +127,16 @@ def predict_trcm(
         device=str(device),
     )
     dataset = PairedFrameDataset(
-        paths.dataset_root,
+        dataset_root,
         split,
         frame_count=int(load_experiment_config()["frame_count"]),
         sequence=True,
     )
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    output_root = paths.results_root / "predictions" / experiment_id / split
+    output_root = (
+        paths.results_root / "predictions" / dataset_namespace(dataset_root) / severity
+        / experiment_id / checkpoint_id / split
+    )
     with torch.inference_mode():
         for frames, _, relative_paths in loader:
             model_input = frames.transpose(1, 2).to(device)

@@ -62,6 +62,7 @@ learning_rate = 0.0001
 num_features = 32
 num_extract_blocks = 5
 num_reconstruct_blocks = 10
+deformable_groups = 4
 gpu = "auto"
 depends_on = []
 
@@ -71,7 +72,7 @@ model = "basicvsrpp"
 enabled = true
 epochs = 200
 batch_size = 1
-patch_size = 128
+patch_size = 256
 learning_rate = 0.0001
 num_features = 32
 num_blocks = 7
@@ -79,7 +80,7 @@ gpu = "auto"
 depends_on = []
 
 [experiments.exp05_trcm_point_sampling]
-name = "Exp05 TRCM Point Sampling"
+name = "Exp05 TRCM Point Sampling (1×1)"
 model = "trcm"
 variant = "point_sampling"
 enabled = true
