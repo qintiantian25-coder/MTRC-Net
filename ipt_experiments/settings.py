@@ -52,6 +52,7 @@ class Paths:
         return (
             self.results_root
             / "runs"
+            / experiment.get("phase2_id", "")
             / experiment["model"]
             / self.training_dataset
             / experiment.get("variant", "default")
@@ -96,6 +97,62 @@ def load_paths(profile: str | None = None) -> Paths:
     )
 
 
+FULL = "exp07_trcm_full"
+PHASE2 = load_toml(PACKAGE_ROOT / "config/phase2.toml")["experiments"]
+STAGE3_SHA256 = "1aa7bae23c7577ee7699dad84f4b7b1f7b1054145b317781fdf7354fff870b28"
+
+
+def _phase2(config):
+    entries = config["experiments"]
+    for key, spec in PHASE2.items():
+        if key not in entries:
+            continue
+        parent = entries[spec["inherits"]]
+        if key != FULL:
+            normal = entries[key].get("lambda_normal", 1.0)
+            diagnostics = entries[key].get("diagnostics", True)
+            if (
+                type(normal) not in (float, int)
+                or not math.isfinite(normal)
+                or normal < 0
+                or type(diagnostics) is not bool
+            ):
+                raise ValueError(f"Invalid region loss or diagnostic option: {key}")
+            spec = dict(spec, lambda_normal=normal, diagnostics=diagnostics)
+        if entries[key] != spec or config["gpu_min_free_mib"].get("full") != 73728:
+            raise ValueError(f"Invalid second-phase configuration: {key}")
+        entry = dict(parent, **spec, phase2_id=key, enabled=True)
+        if key == FULL:
+            if entry["model"] != "trcm" or entry["formal_config"] != "stage3.cfg":
+                raise ValueError("Expected official Stage-3")
+        else:
+            edvr = key == "exp08_edvr_balanced"
+            expected = dict(
+                model="edvr" if edvr else "basicvsrpp",
+                variant="standard",
+                num_features=64,
+                learning_rate=1e-4,
+                min_epochs=40,
+            )
+            if edvr:
+                expected.update(deformable_groups=8, num_extract_blocks=5, num_reconstruct_blocks=10)
+            else:
+                expected.update(num_blocks=7)
+                if not entry["spynet_pretrained"]:
+                    raise ValueError("Exp09 requires official SPyNet initialization")
+            if not config.get("verification_only"):
+                expected.update(epochs=100, batch_size=1, patch_size=128 if edvr else 256)
+            policy = dict(monitor="val_blind_psnr", mode="max", patience=15, min_delta=0.01)
+            if (
+                not expected.items() <= entry.items()
+                or not policy.items() <= entry["early_stopping"].items()
+                or config["selection"]["general"] != "val_blind_psnr"
+                or entry.get("init_dir")
+            ):
+                raise ValueError(f"Incompatible calibrated protocol for {key}")
+        entries[key] = entry
+
+
 SELECTION_METRICS = ("val_full_mae", "val_full_psnr", "val_blind_psnr")
 
 
@@ -126,7 +183,9 @@ def load_experiment_config(env=None) -> dict[str, Any]:
         or stop["min_delta"] < 0
     ):
         raise ValueError("Invalid early stopping parameters")
-    for entry in config["experiments"].values():
+    for key_id, entry in config["experiments"].items():
+        if key_id in PHASE2:
+            continue
         trcm = entry["model"] == "trcm"
         if entry["training_dataset"] != ("block_v1" if trcm else "general"):
             raise ValueError("Phase one only trains external models on General and Stage-3 on Block-v1")
@@ -177,6 +236,7 @@ def load_experiment_config(env=None) -> dict[str, Any]:
                     entry[key] = config.get("stage3_subset", 1)
                 if key == "patch_size" and entry["model"] != "basicvsrpp" and not config.get("stage3_subset"):
                     entry[key] = 64
+    _phase2(config)
     return config
 
 
@@ -194,6 +254,8 @@ def jobs(paths, ids=None, datasets=None):
         raise ValueError("General and Block-v1 must have distinct roots")
     for key in dict.fromkeys(ids or config["experiments"]):
         exp = config["experiments"][key]
+        if not ids and key in PHASE2:
+            continue
         if not exp["enabled"]:
             if ids:
                 raise ValueError(f"Disabled experiment: {key}")
@@ -205,10 +267,15 @@ def jobs(paths, ids=None, datasets=None):
 
 def targets(paths, exp):
     if exp["model"] == "trcm":
-        return ["Q30"]
+        return ["Q06", "Q12", "Q18", "Q30"] if exp["variant"] == "full" else ["Q30"]
     result = ["Q06", "Q12", "Q18", "Q30"]
     if paths.training_dataset == "general":
         result.insert(0, "general")
-        if paths.real_ir_root and paths.real_evaluator and paths.real_evaluator.is_file():
+        if (
+            not exp.get("phase2_id")
+            and paths.real_ir_root
+            and paths.real_evaluator
+            and paths.real_evaluator.is_file()
+        ):
             result.append("real_ir")
     return result

@@ -1,6 +1,7 @@
 """Opt-in bookkeeping for IPT runs of the official Trainer_BlockV1."""
 
 import hashlib
+import json
 import math
 import os
 import random
@@ -13,21 +14,59 @@ import torch
 from models.stage3_trcm import TRCM_TRAINABLE_TOP
 
 from .gpu import Peaks
+from .settings import FULL
 from .training import (
     _append_epoch_csv,
     _atomic_json,
     _load_checkpoint,
     _save_checkpoint,
     _set_status,
+    sha256,
 )
 
 MODES = {
+    "full": ("dense", True),
     "point_sampling": ("point_sampling", True),
     "without_explicit_differences": ("dense", False),
 }
 
 
+def check_files(root):
+    recorded = json.loads((root / "stage3_hashes.json").read_text())
+    if sha256(root / "inference.cfg") != recorded["inference.cfg"]:
+        raise ValueError("Changed Exp07 inference configuration")
+    for name in ("latest.pt", "model_best_blockv1_trc.pt"):
+        if sha256(root / "model_stage2" / name) != recorded[name]:
+            raise ValueError(f"Changed Exp07 checkpoint: {name}")
+
+
+def res_hash(model):
+    digest = hashlib.sha256()
+    keys = {"feature_extractor", "SRB_blocks", "res_conv1", "res_conv2", "upsample"}
+    seen = set()
+    for name, param in model.restoration_network.named_parameters():
+        group = name.split(".")[0]
+        if group in keys:
+            seen.add(group)
+            digest.update(name.encode())
+            digest.update(param.detach().cpu().numpy().tobytes())
+    if not (keys - {"upsample"}) <= seen:
+        raise ValueError(f"Incomplete Spatial Res: {seen}")
+    return digest.hexdigest()
+
+
 def verify(model, config, variant):
+    if (variant == "full" or getattr(config, "ipt_experiment_id", "") == FULL) and (
+        variant != "full"
+        or getattr(config, "ipt_experiment_id", "") != FULL
+        or (config.seed, config.s2_blockv1_central_size, config.val_period) != (1234, 128, 5)
+        or not config.use_amp
+        or config.amp_dtype != "bf16"
+        or config.grad_clip_norm != 0.5
+        or config.lr != 5e-5
+        or (config.trcm_sampling_mode, config.trcm_explicit_differences) != MODES[variant]
+    ):
+        raise RuntimeError("Invalid Exp07 configuration")
     trcm = model.restoration_network.trcm_module
     if (
         type(model).__name__ != "MTRCNet"
@@ -69,6 +108,7 @@ def audit(trainer):
         raise RuntimeError(f"Wrong TRCM parameter groups: {groups}")
     return dict(
         parameters=rows,
+        res_sha256=res_hash(trainer.model),
         trainable_groups=groups,
         trainable_sha256=hashes[True].hexdigest(),
         frozen_sha256=hashes[False].hexdigest(),
@@ -76,12 +116,15 @@ def audit(trainer):
 
 
 def checkpoint_meta(trainer):
+    rng = np.random.get_state()
+    if trainer.config.ablation_mode == "full":
+        rng = (rng[0], rng[1].tolist(), *rng[2:])
     return dict(
         variant=trainer.config.ablation_mode,
         best_blockv1_trc=trainer.best_blockv1_trc,
         best_blockv1_trc_epoch=trainer.best_blockv1_trc_epoch,
         python_rng=random.getstate(),
-        numpy_rng=np.random.get_state(),
+        numpy_rng=rng,
         torch_rng=torch.get_rng_state(),
         cuda_rng=torch.cuda.get_rng_state(),
     )
@@ -97,6 +140,14 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     if not len(train_loader) or not len(val_loader):
         raise ValueError("Empty Stage-3 train or validation loader (check drop_last)")
     root = Path(config.save_dir)
+    full = config.ablation_mode == "full"
+    formal = full and not json.loads((root / "config_snapshot.json").read_text())["verification_only"]
+    if formal and (
+        (len(train_loader.dataset), len(train_loader), len(val_loader.dataset)) != (1057, 264, 316)
+        or not train_loader.drop_last
+        or (train_loader.batch_size, config.patch_size, config.num_epochs) != (4, 224, 10)
+    ):
+        raise ValueError("Exp07 Stage-3 budget or window mismatch")
     peaks = Peaks(root, torch.device("cuda", torch.cuda.current_device()))
     if (
         peaks.info["physical_gpu"] != int(os.environ["MTRC_IPT_PHYSICAL_GPU"])
@@ -115,12 +166,35 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
             variant=config.ablation_mode,
             learning_rate=config.lr,
             precision="original_fp32",
+            **(
+                dict(
+                    seed=config.seed,
+                    sampling=config.trcm_sampling_mode,
+                    explicit_differences=config.trcm_explicit_differences,
+                    central_supervision=config.s2_blockv1_central_size,
+                    loss=config.s2_trc_loss_mode,
+                    fusion=trainer.model.mtrc_fusion_mode,
+                    lambda0=config.s2_trc_lambda0,
+                    amp=config.amp_dtype,
+                    grad_clip=config.grad_clip_norm,
+                    train_windows=len(train_loader.dataset),
+                    steps_per_epoch=len(train_loader),
+                    drop_last=train_loader.drop_last,
+                    validation_centers=len(val_loader.dataset),
+                )
+                if full
+                else {}
+            ),
         ),
     )
     folder = Path(trainer.checkpoint_path)
     best = folder / "model_best_blockv1_trc.pt"
     if config.resume_mode == "resume":
-        state = _load_checkpoint(Path(config.resume_from), torch.device("cpu"))
+        state = (
+            torch.load(config.resume_from, map_location="cpu", weights_only=True)
+            if full
+            else _load_checkpoint(Path(config.resume_from), torch.device("cpu"))
+        )
         if (
             not trainer.resume_state_restored
             or state["variant"] != config.ablation_mode
@@ -139,6 +213,10 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     else:
         trainer.global_step = 0
     before = audit(trainer)
+    if full and start:
+        initial = json.loads((root / "parameters_start_0.json").read_text())
+        if any(before[k] != initial[k] for k in ("res_sha256", "frozen_sha256")):
+            raise RuntimeError("Frozen parameters changed across resume")
     _atomic_json(root / f"parameters_start_{start}.json", before)
     print(f"IPT Trainer_BlockV1 MTRCNet {config.ablation_mode} start={start} paper_l1 paper_fill")
     for epoch in range(start, config.num_epochs):
@@ -157,7 +235,9 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
         if not trainer.ipt_losses or trainer.global_step <= step:
             raise RuntimeError("No finite Stage-3 updates")
         after = audit(trainer)
-        if before["frozen_sha256"] != after["frozen_sha256"]:
+        if formal and trainer.global_step != (epoch + 1) * 264:
+            raise RuntimeError("Exp07 expected exactly 264 updates per epoch")
+        if before["frozen_sha256"] != after["frozen_sha256"] or before["res_sha256"] != after["res_sha256"]:
             raise RuntimeError("Frozen parameters changed")
         if before["trainable_sha256"] == after["trainable_sha256"]:
             raise RuntimeError("No TRCM parameters updated")
@@ -182,6 +262,11 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
         state = trainer._build_checkpoint_dict(epoch)
         state.update(checkpoint_meta(trainer))
         _save_checkpoint(folder / "latest.pt", state)
+        if full:
+            _atomic_json(
+                root / "stage3_hashes.json",
+                {f.name: sha256(f) for f in (folder / "latest.pt", best, root / "inference.cfg")},
+            )
         record["epoch_seconds"] = time.monotonic() - t0
         _append_epoch_csv(root / "epochs.csv", record)
         _set_status(
@@ -190,6 +275,7 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
             best_checkpoint=str(best),
             last_checkpoint=str(folder / "latest.pt"),
             best_val_trc=trainer.best_blockv1_trc,
+            best_val_trc_epoch=trainer.best_blockv1_trc_epoch + 1,
             skipped_non_finite=trainer.skipped_non_finite,
         )
         print(record, flush=True)

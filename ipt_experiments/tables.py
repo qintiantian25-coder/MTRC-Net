@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .manifest import SEVERITIES, digest, ids, test_manifest
-from .settings import TABLE_MATRIX_CONFIG, Paths, load_experiment_config, load_toml
+from .settings import PHASE2, TABLE_MATRIX_CONFIG, Paths, load_experiment_config, load_toml
 from .training import _atomic_json, sha256
 
 _INDEX_FIELDS = (
@@ -298,6 +298,8 @@ def generate_tables(paths, adaptation="none"):
         if item.get("run_id") != paths.run_id or item.get("verification_only") != verification:
             continue
         key, target = item["experiment_id"], item["severity"]
+        if key in PHASE2:
+            continue
         exp = config["experiments"][key]
         if item.get("adaptation") != adaptation:
             continue
@@ -385,6 +387,8 @@ def generate_tables(paths, adaptation="none"):
             continue
         records = []
         for key, exp in config["experiments"].items():
+            if exp.get("phase2_id"):
+                continue
             if (exp["model"] == "trcm") != (number == "V"):
                 continue
             method = exp["name"] + (

@@ -353,6 +353,7 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
     real_infer = (
         action == "infer"
         and target == "real_ir"
+        and not experiment.get("phase2_id")
         and paths.real_ir_root
         and paths.training_dataset == "general"
         and experiment["model"] != "trcm"
@@ -384,12 +385,17 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
     revision = provenance.revision()
     if experiment["model"] == "trcm":
         chosen = {"metric": "blockv1_trc", "sha256": status["sha256"][str(files[-1])]}
+        if experiment.get("variant") == "full":
+            chosen.update(epoch=status["best_val_trc_epoch"], value=status["best_val_trc"], mode="min")
     else:
         chosen = {
             k: dict(metric=r["metric"], **r["selected"])
             for k, r in selection.report(root, experiment)[0].items()
         }
     rows = manifest.test_manifest(paths, target)
+    if experiment.get("phase2_id") and not snapshot["verification_only"]:
+        if len(rows) != 461 or any(_read_gray(Path(r["gt_path"])).shape != (512, 640) for r in rows):
+            raise ValueError("Phase two requires 461 full resolution test centers")
     dataset = "block_v1" if target in manifest.SEVERITIES else target
     hashes = {str(f): status["sha256"][str(f)] for f in files}
     ckpt = "best-" + manifest.digest(hashes)[:16]
@@ -411,11 +417,22 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
                 raise ValueError(f"Manifest changed: {listing}")
     else:
         write_csv(listing, rows)
+    paired = experiment.get("variant") == "full"
+    if paired:
+        from .paired_outputs import NODES, score_pair
     marker = out / "predicted.json"
     inference_record = out / "inference.json"
 
     def prediction_hashes(row):
         name = row["image"]
+        if paired:
+            return {
+                node: dict(
+                    prediction=sha256(out / node / "predictions" / name),
+                    float=sha256(out / node / "float" / (name + ".npy")),
+                )
+                for node in NODES
+            }
         hashes = {"prediction": sha256(out / "predictions" / name)}
         if dataset == "block_v1":
             hashes["float"] = sha256(out / "float" / (name + ".npy"))
@@ -427,18 +444,46 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         predict(experiment, root, files, rows, out, device_name)
         _atomic_json(inference_record, dict(revision=revision, selection=chosen, checkpoint=hashes))
         _atomic_json(marker, {r["image"]: prediction_hashes(r) for r in rows})
-    predicted = {
-        p.relative_to(out / "predictions").as_posix() for p in (out / "predictions").rglob("*") if p.is_file()
-    }
-    if predicted != set(manifest.ids(rows)) or {r["image"]: prediction_hashes(r) for r in rows} != json.loads(
-        marker.read_text()
-    ):
+    for node in NODES if paired else ("",):
+        for folder in ("predictions", "float") if paired else ("predictions",):
+            base = out / node / folder
+            predicted = {p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file()}
+            suffix = ".npy" if folder == "float" else ""
+            if predicted != {name + suffix for name in manifest.ids(rows)}:
+                raise ValueError(f"Prediction coverage mismatch: {base}")
+    if {r["image"]: prediction_hashes(r) for r in rows} != json.loads(marker.read_text()):
         raise ValueError(f"Prediction coverage mismatch or modified images: {out}")
     inference = json.loads(inference_record.read_text())
     if inference["checkpoint"] != hashes or inference["selection"] != chosen:
         raise ValueError("Prediction provenance mismatch")
     if action == "infer":
-        return out / "predictions"
+        return out if paired else out / "predictions"
+    if paired:
+        return score_pair(
+            out,
+            rows,
+            dict(
+                **snapshot,
+                model="trcm",
+                variant="full",
+                test_dataset=dataset,
+                split="test",
+                severity=target,
+                checkpoint=hashes,
+                checkpoint_sha256=hashes[str(files[-1])],
+                checkpoint_id=ckpt,
+                selection=chosen,
+                evaluation_revision=revision,
+                inference_revision=inference["revision"],
+                inference_gpu=json.loads((out / "gpu.json").read_text()),
+                ids_sha256=manifest.digest(manifest.ids(rows)),
+                images=len(rows),
+                git_revision=(root / "git_revision.txt").read_text(),
+                model_config=json.loads((root / "model.json").read_text()),
+                inference_config_sha256=sha256(root / "inference.cfg"),
+                res_sha256=json.loads((root / "parameters_end.json").read_text())["res_sha256"],
+            ),
+        )
     if target == "real_ir":
         if (out / "summary.json").exists() and paths.real_evaluator:
             old = json.loads((out / "summary.json").read_text())

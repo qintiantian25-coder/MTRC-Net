@@ -1824,6 +1824,9 @@ class Trainer:
         print('          scheduler_D.last_epoch == R       : OK')
 
     def _load_training_file(self, path):
+        if getattr(self.config, 'ipt_experiment_id', '') == 'exp07_trcm_full':
+            # Exp07 serializes RNG state as primitives, including on resume.
+            return torch.load(path, map_location='cpu', weights_only=True)
         if getattr(self.config, 'ablation_mode', 'full') in ('point_sampling', 'without_explicit_differences'):
             # Trusted local checkpoints contain NumPy RNG state. Remap CUDA devices on resume.
             return torch.load(path, map_location='cpu', weights_only=False)

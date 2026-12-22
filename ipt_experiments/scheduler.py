@@ -76,6 +76,8 @@ def plan_rows(paths, ids=None, datasets=None):
             for suffix in ("blur", "sharp")
         ]
         required.append(bound.dataset_root / "val_mask")
+        if exp.get("loss") == "region_balanced_l1":
+            required.append(bound.dataset_root / "train_mask")
         if exp["model"] == "trcm":
             required += [
                 bound.stage1_checkpoint,
@@ -250,7 +252,8 @@ def launch_all(paths, strict=False, ids=None, datasets=None, gpu="auto"):
             if not active:
                 print("Waiting for GPU memory/utilization", flush=True)
             time.sleep(runtime["poll_seconds"])
-    print(f"Report: {generate_tables(paths)}")
+    if not ids or any(not load_experiment_config()["experiments"][k].get("phase2_id") for k in ids):
+        print(f"Report: {generate_tables(paths)}")
     if failed:
         print("Failed jobs:", failed)
     return int(bool(failed))

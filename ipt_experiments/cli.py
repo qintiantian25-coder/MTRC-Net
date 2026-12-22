@@ -50,7 +50,9 @@ def _smoke(gpu: str | None = None, components: list[str] | None = None) -> None:
         raise AssertionError("TRCM point-sampling backward failed")
     print("TRCM 1x1 point sampling and gradients: OK")
 
-    experiments = {e["model"]: e for e in load_experiment_config()["experiments"].values()}
+    experiments = {
+        e["model"]: e for e in load_experiment_config()["experiments"].values() if not e.get("phase2_id")
+    }
     cases = [
         ("bpcnet", "BPCNet", (1, 1, 128, 128), (1, 1, 128, 128)),
         ("wbtsn", "WBTSN Stage I", (1, 1, 128, 128), (1, 1, 128, 128)),

@@ -16,10 +16,10 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from ipt_experiments.settings import EXPERIMENTS_CONFIG, load_experiment_config, load_paths  # noqa: E402
+from ipt_experiments.settings import FULL, PHASE2, EXPERIMENTS_CONFIG, load_experiment_config, load_paths  # noqa: E402
 
 
-def synthetic(folder):
+def synthetic(folder, small_val=False):
     rng = np.random.default_rng(65)
     root = folder / "block"
     for split in ("train", "val", "test"):
@@ -41,12 +41,23 @@ def synthetic(folder):
             writer.writerows(
                 (x, y) for y in range(256) for x in range(256) if 8 <= x % 48 < 24 and 8 <= y % 48 < 24
             )
+    shutil.copytree(root, folder / "general", ignore=shutil.ignore_patterns("test_severity"))
+    for split in ("train", "val", "test"):
+        (folder / "general" / f"{split}_mask/seq/flash_pixel_coords.csv").write_text("frame_name,x,y\n")
+    if small_val:
+        # Only the Block-v1 quick validation fixture is reduced on small GPUs.
+        for path in root.glob("val_*/*/*.png"):
+            assert cv2.imwrite(str(path), cv2.imread(str(path), 0)[:128, :128])
+        coords = root / "val_mask/seq/blind_pixel_coords.csv"
+        with coords.open() as stream:
+            rows = list(csv.reader(stream))
+        with coords.open("w") as stream:
+            csv.writer(stream).writerows([rows[0], *[r for r in rows[1:] if max(map(int, r)) < 128]])
     for level in ("Q06", "Q12", "Q18", "Q30"):
         for part in ("test_blur", "test_mask"):
             path = root / "test_severity" / level / part
             path.parent.mkdir(parents=True, exist_ok=True)
             path.symlink_to(root / part, target_is_directory=True)
-    shutil.copytree(root, folder / "general", ignore=shutil.ignore_patterns("test_severity"))
 
 
 def copy_window(src, sharp, dst, out_sharp, split, count, full_size=True):
@@ -80,13 +91,15 @@ def copy_window(src, sharp, dst, out_sharp, split, count, full_size=True):
             writer.writerows(r for r in reader if Path(r["frame_name"]).name in names)
 
 
-def block_subset(folder, batch, *, external=False, full_size=False, stage3=True):
+def block_subset(
+    folder, batch, *, external=False, full_size=False, stage3=True, all_levels=False, general_batch=None
+):
     paths = load_paths()
     dst = folder / "block"
     if stage3:
         for split, count in (("train", batch + 4), ("val", 5)):
             copy_window(paths.block_v1_root, paths.block_v1_root, dst, dst, split, count, full_size)
-    for level in ("Q06", "Q12", "Q18", "Q30") if external else ("Q30",):
+    for level in ("Q06", "Q12", "Q18", "Q30") if external or all_levels else ("Q30",):
         copy_window(
             paths.severity_root / level,
             paths.block_v1_root,
@@ -100,7 +113,12 @@ def block_subset(folder, batch, *, external=False, full_size=False, stage3=True)
         dst = folder / "general"
         for split in ("train", "val", "test"):
             copy_window(
-                paths.general_root, paths.general_root, dst, dst, split, batch + 4 if split == "train" else 5
+                paths.general_root,
+                paths.general_root,
+                dst,
+                dst,
+                split,
+                (general_batch or batch) + 4 if split == "train" else 5,
             )
 
 
@@ -109,6 +127,7 @@ def fixtures(folder, real_init=False, stage3_subset=None, mode="quick", keys=Non
     original = load_experiment_config()
     if original.get("verification_only"):
         raise ValueError("Start verification from the actual experiment configuration")
+    keys = keys or [k for k in original["experiments"] if k not in PHASE2]
     schedules = {}
     if mode == "production-smoke":
         if stage3_subset:
@@ -119,7 +138,18 @@ def fixtures(folder, real_init=False, stage3_subset=None, mode="quick", keys=Non
             folder,
             batch,
             external=any(exp["model"] != "trcm" for exp in chosen),
+            general_batch=max(
+                (
+                    v
+                    for exp in chosen
+                    if exp["model"] != "trcm"
+                    for k, v in exp.items()
+                    if k.startswith("batch_size")
+                ),
+                default=None,
+            ),
             full_size=True,
+            all_levels=FULL in keys,
             stage3=any(exp["model"] == "trcm" for exp in chosen),
         )
         # Retain the original cosine period even for the two-update check.
@@ -133,10 +163,10 @@ def fixtures(folder, real_init=False, stage3_subset=None, mode="quick", keys=Non
                 )
         real_init = True
     elif stage3_subset:
-        block_subset(folder, stage3_subset)
+        block_subset(folder, stage3_subset, all_levels=FULL in keys)
         real_init = True
     else:
-        synthetic(folder)
+        synthetic(folder, small_val=FULL in keys)
     if not real_init:
         from models.mtrc_net import build_mtrc_net
 
@@ -201,11 +231,13 @@ def verify(args):
     assert cfg["verification_only"] and all(
         v == 2 for exp in cfg["experiments"].values() for k, v in exp.items() if k.startswith("epochs")
     )
-    keys = args.experiments or list(cfg["experiments"])
+    keys = args.experiments or [k for k in cfg["experiments"] if k not in PHASE2]
     if args.stage3_subset:
-        keys = args.experiments or [k for k, v in cfg["experiments"].items() if v["model"] == "trcm"]
+        keys = args.experiments or [
+            k for k, v in cfg["experiments"].items() if v["model"] == "trcm" and k not in PHASE2
+        ]
         if any(cfg["experiments"][key]["model"] != "trcm" for key in keys):
-            raise ValueError("--stage3-subset is for Exp05 and Exp06 only")
+            raise ValueError("--stage3-subset requires Stage-3 experiments")
 
     def cli(*command, interrupt=None, exe=sys.executable):
         extra = {"MTRC_IPT_TEST_INTERRUPT": interrupt} if interrupt else {}
@@ -246,7 +278,8 @@ def verify(args):
 
     cli("launch", "--gpu", args.gpu, "--strict", "--experiments", *keys)
     cli("monitor")
-    cli("tables")
+    if any(k not in PHASE2 for k in keys):
+        cli("tables")
     cli("infer", "--experiment", keys[0], "--target", "Q30", "--gpu", args.gpu)
     cli("score", "--experiment", keys[0], "--target", "Q30")
     statuses = list((results / "runs").rglob("status.json"))
@@ -310,15 +343,24 @@ def verify(args):
         assert all(np.isfinite(float(r["train_loss"])) for r in history)
         if args.mode == "production-smoke":
             assert all(int(r["global_step"]) == int(r["epoch"]) for r in history)
+        if exp.get("loss") == "region_balanced_l1":
+            assert (root / "diagnostics/E001.json").is_file() == exp["diagnostics"]
+            assert all(
+                float(r["gradient_norm"]) > 0 and float(r["loss_total"]) == float(r["train_loss"])
+                for r in history
+            )
         if "trcm" in info["experiment_id"]:
             before, after = [
                 json.loads((root / f"parameters_{name}.json").read_text()) for name in ("start_0", "end")
             ]
             assert before["frozen_sha256"] == after["frozen_sha256"]
+            assert before["res_sha256"] == after["res_sha256"]
             assert before["trainable_sha256"] != after["trainable_sha256"]
             assert "start=1 paper_l1 paper_fill" in (root / "training.log").read_text()
     summaries = list((results / "evaluation").rglob("summary.json"))
-    expected = sum(1 if cfg["experiments"][key]["model"] == "trcm" else 5 for key in keys)
+    expected = sum(
+        12 if key == FULL else 1 if cfg["experiments"][key]["model"] == "trcm" else 5 for key in keys
+    )
     assert len(summaries) == expected
     seen, checkpoints = {}, {}
     for file in summaries:
@@ -339,9 +381,18 @@ def verify(args):
         assert Path(data["metrics"]).exists() and Path(data["pooled"]).exists()
     for key in keys:
         assert seen[key] == (
-            {"Q30"} if cfg["experiments"][key]["model"] == "trcm" else {"general", "Q06", "Q12", "Q18", "Q30"}
+            {"Q06", "Q12", "Q18", "Q30"}
+            if key == FULL
+            else {"Q30"}
+            if cfg["experiments"][key]["model"] == "trcm"
+            else {"general", "Q06", "Q12", "Q18", "Q30"}
         )
-    if len(keys) == 6:
+    if FULL in keys:
+        paired = [json.loads(p.read_text()) for p in summaries if FULL in p.parts]
+        assert len({d["ids_sha256"] for d in paired}) == 1
+        assert len({(d["output"], d["severity"]) for d in paired}) == 12
+        assert all(Path(d["per_sequence"]).is_file() for d in paired)
+    if len(keys) == 6 and not set(keys).intersection(PHASE2):
         for name in ("I", "II", "IV", "V"):
             for ext in ("csv", "md"):
                 assert list((results / "tables").rglob(f"Table_{name}.{ext}"))

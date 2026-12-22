@@ -65,7 +65,8 @@ def train(config):
         else:
             last_epoch = 0
 
-    if getattr(config, 'ablation_mode', 'full') in ('point_sampling', 'without_explicit_differences'):
+    if (getattr(config, 'ablation_mode', 'full') in ('point_sampling', 'without_explicit_differences')
+            or getattr(config, 'ipt_experiment_id', '') == 'exp07_trcm_full'):
         from ipt_experiments.stage3 import fit
         return fit(trainer, train_dataloader, val_dataloader, train_log, val_log, last_epoch)
 

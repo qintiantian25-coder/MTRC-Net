@@ -150,6 +150,7 @@ class Config:
 
         self.resume_iman_lr_match_r = parser.getboolean(
             "training", "resume_iman_lr_match_r", fallback=False)
+        self.ipt_experiment_id = parser.get("training", "ipt_experiment_id", fallback="")
         self.ablation_mode = parser.get("training", "ablation_mode", fallback="full")
         self.trcm_sampling_mode = parser.get(
             "training", "trcm_sampling_mode", fallback="dense"

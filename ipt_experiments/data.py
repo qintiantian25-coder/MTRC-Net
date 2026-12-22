@@ -60,12 +60,18 @@ class PairedFrameDataset(Dataset):
         frame_count: int = 5,
         sequence: bool = False,
         minimum_frame_size: int = 1,
+        training_mask: bool = False,
     ) -> None:
         self.root = Path(data_root)
         self.split = split
         self.patch_size = int(patch_size) if split == "train" else 0
         self.frame_count = int(frame_count)
         self.sequence = sequence
+        self.training_mask = training_mask
+        if training_mask:
+            if split != "train" or not sequence or frame_count != 5:
+                raise ValueError("Static+flash supervision requires five-frame training")
+            self.mask_cache = {}
         self.minimum_frame_size = int(minimum_frame_size)
         if self.sequence and (self.frame_count < 1 or self.frame_count % 2 == 0):
             raise ValueError(f"Sequence frame_count must be a positive odd number, got {self.frame_count}")
@@ -147,12 +153,22 @@ class PairedFrameDataset(Dataset):
             sequence_name, center_index, window = self.sequence_windows[index]
             inputs = [_read_gray(blur) for blur, _ in window]
             target = _read_gray(window[self.frame_count // 2][1])
+            name = f"{sequence_name}/{window[self.frame_count // 2][0].name}"
+            if self.training_mask:
+                from .evaluation import _ground_truth_blind_mask
+
+                relative = Path(name)
+                mask_root = self.root / "train_mask"
+                if not (mask_root / sequence_name / "blind_pixel_coords.csv").is_file():
+                    raise FileNotFoundError(f"Missing training mask for {name}")
+                inputs.append(
+                    _ground_truth_blind_mask(
+                        mask_root, relative, relative.name, *target.shape, self.mask_cache
+                    )
+                )
             inputs, target = self._crop_pair(inputs, target)
-            return (
-                torch.stack([_to_tensor(image) for image in inputs]),
-                _to_tensor(target),
-                f"{sequence_name}/{window[self.frame_count // 2][0].name}",
-            )
+            mask = (_to_tensor(inputs.pop()),) if self.training_mask else ()
+            return (torch.stack([_to_tensor(image) for image in inputs]), _to_tensor(target), name, *mask)
 
         blur_path, sharp_path = self.pairs[index]
         noisy, target = _read_gray(blur_path), _read_gray(sharp_path)

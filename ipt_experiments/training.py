@@ -234,6 +234,7 @@ def _check_grad(model):
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"), error_if_nonfinite=True)
     if not norm:
         raise FloatingPointError("No nonzero gradient")
+    return norm
 
 
 def _train_wbtsn_stage2(
@@ -490,6 +491,10 @@ def run_baseline(
     status_path = run_dir / "status.json"
     model_name = str(config["model"])
     sequence = model_name in {"edvr", "basicvsrpp"}
+    balanced = config.get("loss") == "region_balanced_l1"
+    if balanced:
+        from . import video_diagnostics
+        from .balanced import region_balanced_l1, epoch_metrics
     frame_count = int(global_config["frame_count"])
 
     try:
@@ -499,9 +504,12 @@ def run_baseline(
             int(config["patch_size"]),
             frame_count,
             sequence=sequence,
+            training_mask=balanced,
             minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
         )
         val_set = ValidationFrames(data_root, sequence)
+        if balanced and not global_config.get("verification_only") and len(val_set) != 316:
+            raise ValueError("Expected 316 General validation centers")
         train_loader = _loader(
             train_set,
             int(config["batch_size_stage1" if model_name == "wbtsn" else "batch_size"]),
@@ -604,7 +612,8 @@ def run_baseline(
             with peaks.measure("training"):
                 model.train()
                 train_losses = []
-                for inputs, target, _ in train_loader:
+                regions = []
+                for inputs, target, _, *masks in train_loader:
                     inputs, target = (
                         inputs.to(device, non_blocking=True),
                         target.to(device, non_blocking=True),
@@ -612,12 +621,36 @@ def run_baseline(
                     optimizer.zero_grad(set_to_none=True)
                     with _amp_context(device, amp):
                         predictions = model(inputs)
-                        loss = _loss_baseline(predictions, target, model_name, device)
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError(f"Non-finite loss at epoch {epoch + 1}, step {global_step}")
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    _check_grad(model)
+                        if balanced:
+                            loss, region = region_balanced_l1(
+                                predictions, target, masks[0].to(device), config["lambda_normal"]
+                            )
+                        else:
+                            loss = _loss_baseline(predictions, target, model_name, device)
+                    try:
+                        if not torch.isfinite(loss):
+                            raise FloatingPointError(
+                                f"Non-finite loss at epoch {epoch + 1}, step {global_step}"
+                            )
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        norm = _check_grad(model)
+                    except (FloatingPointError, RuntimeError) as exc:
+                        if balanced:
+                            _atomic_json(
+                                run_dir / "diagnostics" / "failure.json",
+                                dict(
+                                    epoch=epoch + 1,
+                                    global_step=global_step,
+                                    reason=str(exc),
+                                    nonfinite=not torch.isfinite(loss).item()
+                                    or "non-finite" in str(exc).lower(),
+                                    abnormal_gradient=True,
+                                ),
+                            )
+                        raise
+                    if balanced:
+                        regions.append(dict(region, gradient_norm=float(norm)))
                     scaler.step(optimizer)
                     scaler.update()
                     if scheduler is not None:
@@ -645,7 +678,18 @@ def run_baseline(
                         )
 
             with peaks.measure("validation"):
-                val_metrics = validate(model, val_loader, device, paths.training_dataset)
+                diagnostic = (
+                    {}
+                    if balanced and config["diagnostics"] and video_diagnostics.scheduled(epoch + 1)
+                    else None
+                )
+                if diagnostic is None:
+                    val_metrics = validate(model, val_loader, device, paths.training_dataset)
+                else:
+                    val_metrics = validate(
+                        model, val_loader, device, paths.training_dataset, diagnostic=diagnostic
+                    )
+                    video_diagnostics.record(run_dir, epoch + 1, model, diagnostic, regions)
             epoch_seconds = time.monotonic() - epoch_started
             record = {
                 "epoch": epoch + 1,
@@ -657,6 +701,8 @@ def run_baseline(
                 "epoch_seconds": epoch_seconds,
                 "learning_rate": float(optimizer.param_groups[0]["lr"]),
             }
+            if balanced:
+                record.update(epoch_metrics(regions))
             record["stage"] = "stage1" if model_name == "wbtsn" else "training"
             best_mae = min(best_mae, record["val_full_mae"])
             payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae, config, scheduler)

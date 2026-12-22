@@ -37,7 +37,7 @@ class ValidationFrames(torch.utils.data.Dataset):
 
 
 @torch.inference_mode()
-def validate(model, loader, device, dataset, generator=None):
+def validate(model, loader, device, dataset, generator=None, diagnostic=None):
     from .evaluation import _ground_truth_blind_mask, _psnr_from_sse, formal_metrics
 
     if dataset not in ("general", "block_v1"):
@@ -55,7 +55,7 @@ def validate(model, loader, device, dataset, generator=None):
             pred = pred + generator(pred, inputs)
         if pred.shape != target.shape or not torch.isfinite(pred).all():
             raise ValueError(f"Invalid validation prediction: {names}")
-        for name, output, label in zip(names, pred, target):
+        for index, (name, output, label) in enumerate(zip(names, pred, target)):
             seen.append(name)
             raw = output[0].float().clamp(0, 1).cpu().numpy()
             gt = np.rint(label[0].numpy() * 255).astype(np.uint8)
@@ -70,6 +70,11 @@ def validate(model, loader, device, dataset, generator=None):
             mask = _ground_truth_blind_mask(
                 loader.dataset.mask_root, Path(name), Path(name).name, *gt.shape, cache
             )
+            if diagnostic is not None and name == loader.dataset.rows[0]["image"]:
+                from .video_diagnostics import identity_metrics
+
+                source = inputs[index, 2, 0].cpu().numpy()
+                diagnostic.update(image=name, **identity_metrics(source, raw, gt, mask))
             blind = error[mask]
             full_abs += float(np.abs(error).sum())
             full_sse += float(np.square(error).sum())

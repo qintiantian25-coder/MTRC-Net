@@ -164,11 +164,13 @@ def check_training(paths, exp):
             ):
                 raise ValueError(f"Overlapping or test path in training: {path}")
             seen.add(path)
-        if exp["model"] == "trcm":
-            build(
+        if exp["model"] == "trcm" or exp.get("loss") == "region_balanced_l1":
+            rows = build(
                 root / f"{split}_blur",
                 root / f"{split}_sharp",
                 root / f"{split}_mask",
                 split,
                 check_images=False,
             )
+            if exp.get("loss") == "region_balanced_l1" and not all(row["flash_path"] for row in rows):
+                raise FileNotFoundError(f"Missing General flash_pixel_coords.csv for {split}")

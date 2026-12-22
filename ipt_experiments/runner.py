@@ -15,7 +15,8 @@ from pathlib import Path
 import torch
 
 from . import gpu as hardware, selection, provenance, manifest
-from .settings import WORKSPACE_ROOT, Paths, load_experiment_config
+from .stage3 import MODES, check_files
+from .settings import FULL, STAGE3_SHA256, WORKSPACE_ROOT, Paths, load_experiment_config
 from .training import _atomic_json, _load_checkpoint, _set_status, run_baseline, sha256
 
 
@@ -59,10 +60,11 @@ def _trcm_config(
     training["batch_size"] = str(experiment["batch_size"])
     training["patch_size"] = str(experiment["patch_size"])
     training["gpu"] = "0"
-    training["trcm_sampling_mode"] = (
-        "point_sampling" if experiment["variant"] == "point_sampling" else "dense"
-    )
-    training["trcm_explicit_differences"] = str(experiment["variant"] != "without_explicit_differences")
+    sampling, explicit = MODES[experiment["variant"]]
+    training["trcm_sampling_mode"] = sampling
+    training["trcm_explicit_differences"] = str(explicit)
+    if experiment_id == FULL:
+        training["ipt_experiment_id"] = FULL
     training["ablation_mode"] = str(experiment["variant"])
     settings = load_experiment_config()
     if settings.get("verification_only") and settings.get("verification_mode") != "production-smoke":
@@ -206,8 +208,15 @@ def require_complete(paths, exp):
         ):
             raise RuntimeError(f"Stage I incomplete: {stage1_last}")
         del primary
+    full = exp.get("phase2_id") == FULL
+    if full:
+        check_files(paths.run(exp))
     for path in (last, files[-1]):
-        state = _load_checkpoint(path, torch.device("cpu"))
+        state = (
+            torch.load(path, map_location="cpu", weights_only=True)
+            if full
+            else _load_checkpoint(path, torch.device("cpu"))
+        )
         limit = exp.get("epochs", exp.get("epochs_stage2"))
         if exp["model"] != "trcm":
             info = reports["stage2" if exp["model"] == "wbtsn" else "training"]
@@ -260,7 +269,7 @@ def prepare(key, paths, finetune=None, *, evaluation=False):
         exp["selection_metric"] = config["selection"][paths.training_dataset]
     if paths.training_dataset == exp["training_dataset"] and finetune is None:
         return exp
-    if exp["model"] == "trcm" or paths.training_dataset != "block_v1":
+    if exp.get("phase2_id") or exp["model"] == "trcm" or paths.training_dataset != "block_v1":
         raise ValueError(f"Invalid experiment/dataset: {key}/{paths.training_dataset}")
     if evaluation:
         saved = json.loads((paths.run(exp) / "config_snapshot.json").read_text())["experiment"]
@@ -359,10 +368,8 @@ def run_experiment(experiment_id, paths, gpu, finetune=None):
             else:
                 config["spynet"] = dict(initialization="random")
         if exp["model"] == "trcm":
-            config["ablation"] = dict(
-                sampling="point_sampling" if exp["variant"] == "point_sampling" else "dense",
-                explicit_differences=exp["variant"] != "without_explicit_differences",
-            )
+            sampling, explicit = MODES[exp["variant"]]
+            config["ablation"] = dict(sampling=sampling, explicit_differences=explicit)
             config["selection_metric"] = "blockv1_trc"
             inputs = [
                 paths.stage1_checkpoint,
@@ -374,6 +381,14 @@ def run_experiment(experiment_id, paths, gpu, finetune=None):
         if exp.get("init_dir"):
             inputs.extend(_general_initialization(paths, experiment_id, exp, config["verification_only"]))
         config["init_sha256"] = {str(path): sha256(path) for path in inputs}
+        if experiment_id == FULL:
+            if (
+                config["verification_mode"] != "quick"
+                and config["init_sha256"][str(paths.trcm_init_checkpoint)] != STAGE3_SHA256
+            ):
+                raise ValueError("Exp07 requires the verified recipe_E10 stage3_init.pt")
+            if (root / "model_stage2/latest.pt").exists():
+                check_files(root)
         snapshot = root / "config_snapshot.json"
         if snapshot.exists():
             if json.loads(snapshot.read_text()) != config:

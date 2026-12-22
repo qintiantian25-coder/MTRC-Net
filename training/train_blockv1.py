@@ -470,7 +470,8 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
             _fl()
 
         prev = getattr(self, 'best_blockv1_trc', float('inf'))
-        if val_trc < prev - 1e-9:
+        tolerance = 0.0 if getattr(self.config, 'ipt_experiment_id', '') == 'exp07_trcm_full' else 1e-9
+        if val_trc < prev - tolerance:
             self.best_blockv1_trc = val_trc
             self.best_blockv1_trc_epoch = epoch
             try:

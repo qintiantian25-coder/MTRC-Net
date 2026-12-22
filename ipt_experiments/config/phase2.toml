@@ -1,0 +1,19 @@
+# Added to a copy of the calibrated configuration by extend_phase2_config.py.
+[experiments.exp07_trcm_full]
+name = "Exp07 Full TRCM"
+inherits = "exp05_trcm_point_sampling"
+variant = "full"
+
+[experiments.exp08_edvr_balanced]
+name = "Exp08 EDVR Region-Balanced L1"
+inherits = "exp03_edvr"
+loss = "region_balanced_l1"
+lambda_normal = 1.0
+diagnostics = true
+
+[experiments.exp09_basicvsrpp_balanced]
+name = "Exp09 BasicVSR++ Region-Balanced L1"
+inherits = "exp04_basicvsrpp"
+loss = "region_balanced_l1"
+lambda_normal = 1.0
+diagnostics = true
