@@ -39,7 +39,7 @@ def _decision(policy, epoch, reference_epoch):
         # The first observation is a baseline, never evidence of a recent gain.
         recent = reference_epoch > 1 and bad < policy["recent_epochs"]
         reason = "potentially_not_converged" if recent else "max_epochs_reached"
-    elif epoch >= policy["min_epochs"] and bad >= policy["patience"]:
+    elif not policy.get("fixed_budget") and epoch >= policy["min_epochs"] and bad >= policy["patience"]:
         reason = "early_stopping"
     return dict(bad_epochs=bad, stopped=reason == "early_stopping", stop_reason=reason, actual_epochs=epoch)
 

@@ -52,7 +52,7 @@ class Paths:
         return (
             self.results_root
             / "runs"
-            / experiment.get("phase2_id", "")
+            / experiment.get("phase3_id", experiment.get("phase2_id", ""))
             / experiment["model"]
             / self.training_dataset
             / experiment.get("variant", "default")
@@ -237,6 +237,10 @@ def load_experiment_config(env=None) -> dict[str, Any]:
                 if key == "patch_size" and entry["model"] != "basicvsrpp" and not config.get("stage3_subset"):
                     entry[key] = 64
     _phase2(config)
+    if env.get("MTRC_IPT_PHASE3") == "1":
+        from .phase3 import register
+
+        register(config)
     return config
 
 
@@ -254,7 +258,7 @@ def jobs(paths, ids=None, datasets=None):
         raise ValueError("General and Block-v1 must have distinct roots")
     for key in dict.fromkeys(ids or config["experiments"]):
         exp = config["experiments"][key]
-        if not ids and key in PHASE2:
+        if not ids and (key in PHASE2 or exp.get("phase3_id")):
             continue
         if not exp["enabled"]:
             if ids:

@@ -265,6 +265,18 @@ def prepare(key, paths, finetune=None, *, evaluation=False):
     exp = config["experiments"][key].copy()
     if not exp["enabled"]:
         raise ValueError(f"Disabled experiment: {key}")
+    if exp.get("phase3_id"):
+        from .phase3 import source_dir
+
+        if (
+            paths.training_dataset != "block_v1"
+            or finetune is not None
+            or paths.run_id in ("default", exp["source_run"])
+            or (paths.run_id == "smoke" and not config.get("verification_only"))
+        ):
+            raise ValueError("Phase 3 requires an independent --run-id and the fixed Block-v1 recipe")
+        exp["init_dir"] = str(source_dir(paths, exp, config))
+        return exp
     if exp["model"] != "trcm":
         exp["selection_metric"] = config["selection"][paths.training_dataset]
     if paths.training_dataset == exp["training_dataset"] and finetune is None:
@@ -362,7 +374,9 @@ def run_experiment(experiment_id, paths, gpu, finetune=None):
         if exp["model"] == "basicvsrpp":
             from .spynet import URL, SHA256, official_state
 
-            if exp["spynet_pretrained"]:
+            if exp.get("phase3_id"):
+                config["spynet"] = dict(initialization="full_exp09_checkpoint", sha256=exp["hashes"][0])
+            elif exp["spynet_pretrained"]:
                 official_state(exp["spynet_pretrained"])
                 config["spynet"] = dict(url=URL, sha256=SHA256)
             else:
@@ -378,7 +392,12 @@ def run_experiment(experiment_id, paths, gpu, finetune=None):
             ]
         if exp.get("spynet_pretrained"):
             inputs.append(exp["spynet_pretrained"])
-        if exp.get("init_dir"):
+        if exp.get("phase3_id"):
+            from .phase3 import verify_source, files
+
+            config["initialization"] = verify_source(exp)
+            inputs.extend(files(exp))
+        elif exp.get("init_dir"):
             inputs.extend(_general_initialization(paths, experiment_id, exp, config["verification_only"]))
         config["init_sha256"] = {str(path): sha256(path) for path in inputs}
         if experiment_id == FULL:
@@ -403,6 +422,21 @@ def run_experiment(experiment_id, paths, gpu, finetune=None):
                     raise RuntimeError(f"Checkpoint changed: {root}")
                 print(f"SKIP completed {root}")
                 return weights(paths, exp)[0][-1]
+            if exp.get("phase3_id"):
+                history = root / "epochs.csv"
+                if history.is_file():
+                    import csv
+
+                    with history.open() as stream:
+                        for stage in {row["stage"] for row in csv.DictReader(stream)}:
+                            directory = root if stage == "training" else root / stage
+                            if not (directory / "last.pt").is_file():
+                                raise ValueError(f"Missing resume checkpoint for {stage}")
+                for checkpoint in root.rglob("best.pt"):
+                    if not checkpoint.with_name("selection.json").is_file():
+                        raise ValueError("Missing Phase 3 selection metadata")
+                if (root / "stage2/last.pt").exists() and not (root / "stage1/last.pt").exists():
+                    raise ValueError("Missing WBTSN Stage I resume state")
             for selection_file in root.rglob("selection.json"):
                 if not selection_file.with_name("last.pt").is_file():
                     raise FileNotFoundError(f"Missing last.pt for {selection_file}")

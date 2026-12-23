@@ -152,6 +152,28 @@ def check_training(paths, exp):
         raise ValueError("General and Block-v1 must have distinct roots")
     if "test_severity" in root.resolve().parts:
         raise ValueError("Severity data cannot be used for training")
+    if exp.get("phase3_id"):
+        # Protect against linked directories and files crossing split boundaries.
+        used = {}
+        for split in ("train", "val"):
+            for part in ("blur", "sharp", "mask"):
+                folder = root / f"{split}_{part}"
+                for path in folder.rglob("*"):
+                    if path.is_symlink() and path.is_dir():
+                        raise ValueError(f"Untracked nested training directory: {path}")
+                    if path.is_file():
+                        stat = path.stat()
+                        if used.setdefault((stat.st_dev, stat.st_ino), split) != split:
+                            raise ValueError(f"Overlapping train/validation data: {path}")
+        for folder in [
+            root / "test_sharp",
+            *(paths.severity_root / q / part for q in SEVERITIES for part in ("test_blur", "test_mask")),
+        ]:
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    stat = path.stat()
+                    if (stat.st_dev, stat.st_ino) in used:
+                        raise ValueError(f"Overlapping training and test data: {path}")
     seen = set()
     for split in ("train", "val"):
         for part in ("blur", "sharp", "mask"):
@@ -164,7 +186,7 @@ def check_training(paths, exp):
             ):
                 raise ValueError(f"Overlapping or test path in training: {path}")
             seen.add(path)
-        if exp["model"] == "trcm" or exp.get("loss") == "region_balanced_l1":
+        if exp["model"] == "trcm" or exp.get("loss") == "region_balanced_l1" or exp.get("phase3_id"):
             rows = build(
                 root / f"{split}_blur",
                 root / f"{split}_sharp",
@@ -172,5 +194,9 @@ def check_training(paths, exp):
                 split,
                 check_images=False,
             )
-            if exp.get("loss") == "region_balanced_l1" and not all(row["flash_path"] for row in rows):
+            if (
+                exp.get("loss") == "region_balanced_l1"
+                and paths.training_dataset == "general"
+                and not all(row["flash_path"] for row in rows)
+            ):
                 raise FileNotFoundError(f"Missing General flash_pixel_coords.csv for {split}")

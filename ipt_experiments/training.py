@@ -268,6 +268,12 @@ def _train_wbtsn_stage2(
     for parameter in base_model.parameters():
         parameter.requires_grad_(False)
 
+    phase3 = bool(experiment.get("phase3_id"))
+    if phase3:
+        from .phase3 import frozen_hash, import_gan
+
+        frozen = frozen_hash(base_model)
+
     generator, discriminator = build_wbtsn_stage2(experiment)
     generator, discriminator = generator.to(device), discriminator.to(device)
     train_set = PairedFrameDataset(data_root, "train", int(experiment["patch_size"]))
@@ -322,6 +328,12 @@ def _train_wbtsn_stage2(
             raise ValueError(f"WBTSN Stage II checkpoint configuration differs from {experiment_id}")
         if state["stage1_sha256"] != stage1_hash:
             raise ValueError("Stage I changed during Stage II")
+        if phase3:
+            from .phase3 import reconcile_history
+
+            if state["stage1_frozen_sha256"] != frozen:
+                raise ValueError("Frozen Stage I differs from the Stage II checkpoint")
+            reconcile_history(run_dir, state, "stage2")
         generator.load_state_dict(state["generator_state_dict"])
         discriminator.load_state_dict(state["discriminator_state_dict"])
         g_optimizer.load_state_dict(state["g_optimizer_state_dict"])
@@ -331,10 +343,15 @@ def _train_wbtsn_stage2(
         best_mae = float(state["best_val_mae"])
         _restore_rng(state)
         del state
+    elif phase3:
+        import_gan(experiment, last_path.parent, generator, discriminator)
     elif experiment.get("init_dir"):
         warm = _load_checkpoint(Path(experiment["init_dir"]) / "stage2/best.pt", torch.device("cpu"))
         generator.load_state_dict(warm["generator_state_dict"])
         discriminator.load_state_dict(warm["discriminator_state_dict"])
+
+    if phase3:
+        frozen_hash(base_model, frozen)
 
     def save_stage2(epoch: int, record):
         state = {
@@ -355,6 +372,8 @@ def _train_wbtsn_stage2(
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_state": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
         }
+        if phase3:
+            state["stage1_frozen_sha256"] = frozen
         selection.save(last_path.parent, state, record, winners, metric, snapshot_hash, stop)
 
     for epoch in range(start_epoch, int(experiment["epochs_stage2"])):
@@ -432,6 +451,7 @@ def _train_wbtsn_stage2(
                         error=None,
                     )
 
+        training_seconds = time.monotonic() - started
         if any(p.requires_grad or p.grad is not None for p in base_model.parameters()):
             raise RuntimeError("WBTSN Stage I was not frozen")
         with peaks.measure("validation"):
@@ -447,6 +467,15 @@ def _train_wbtsn_stage2(
         }
         record["learning_rate"] = g_optimizer.param_groups[0]["lr"]
         record["stage"] = "stage2"
+        if phase3:
+            record.update(
+                training_seconds=training_seconds,
+                steps_per_epoch=len(train_loader),
+                optimizer_updates=global_step,
+                discriminator_updates=global_step * discriminator_updates,
+                discriminator_lr=d_optimizer.param_groups[0]["lr"],
+                stage1_frozen_sha256=frozen_hash(base_model, frozen),
+            )
         best_mae = min(best_mae, record["val_full_mae"])
         save_stage2(epoch, record)
         print(record, flush=True)
@@ -492,8 +521,11 @@ def run_baseline(
     model_name = str(config["model"])
     sequence = model_name in {"edvr", "basicvsrpp"}
     balanced = config.get("loss") == "region_balanced_l1"
-    if balanced:
+    phase3 = bool(config.get("phase3_id"))
+    diagnose = sequence and config.get("diagnostics", False) and (balanced or phase3)
+    if diagnose:
         from . import video_diagnostics
+    if balanced:
         from .balanced import region_balanced_l1, epoch_metrics
     frame_count = int(global_config["frame_count"])
 
@@ -508,8 +540,8 @@ def run_baseline(
             minimum_frame_size=256 if model_name == "basicvsrpp" else 1,
         )
         val_set = ValidationFrames(data_root, sequence)
-        if balanced and not global_config.get("verification_only") and len(val_set) != 316:
-            raise ValueError("Expected 316 General validation centers")
+        if (balanced or phase3) and not global_config.get("verification_only") and len(val_set) != 316:
+            raise ValueError("Expected 316 validation centers")
         train_loader = _loader(
             train_set,
             int(config["batch_size_stage1" if model_name == "wbtsn" else "batch_size"]),
@@ -523,7 +555,9 @@ def run_baseline(
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
         epochs = int(config["epochs_stage1" if model_name == "wbtsn" else "epochs"])
-        schedule_steps = global_config.get("schedule_steps", {}).get(model_name, epochs * len(train_loader))
+        schedule_steps = epochs * len(train_loader)
+        if not phase3 or global_config.get("verification_only"):
+            schedule_steps = global_config.get("schedule_steps", {}).get(model_name, schedule_steps)
         scheduler = (
             torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, schedule_steps, eta_min=1e-6)
             if not sequence
@@ -546,7 +580,9 @@ def run_baseline(
         )
         if model_name == "basicvsrpp":
             actual.update(
-                spynet=model.model.spynet_audit,
+                spynet=dict(initialization="full_exp09_checkpoint", source_sha256=config["hashes"][0])
+                if phase3
+                else model.model.spynet_audit,
                 dcn_backend=config["dcn_backend"],
                 spynet_trainable=all(p.requires_grad for p in model.model.spynet.parameters()),
             )
@@ -572,6 +608,10 @@ def run_baseline(
                 raise ValueError("Resume state mismatch")
             if state.get("experiment_config") != config:
                 raise ValueError(f"Checkpoint configuration differs from {experiment_id}")
+            if phase3:
+                from .phase3 import reconcile_history
+
+                reconcile_history(run_dir, state, stage)
             scheduler_state = state.get("scheduler_state_dict")
             if scheduler is not None:
                 scheduler.load_state_dict(scheduler_state)
@@ -585,6 +625,10 @@ def run_baseline(
             del state
             if not best_path.exists():
                 raise FileNotFoundError(best_path)
+        elif phase3:
+            from .phase3 import import_weights
+
+            import_weights(config, primary, model, optimizer, scheduler)
         elif config.get("init_dir"):
             warm = Path(config["init_dir"]) / primary.relative_to(run_dir) / "best.pt"
             model.load_state_dict(_model_state(_load_checkpoint(warm, torch.device("cpu"))))
@@ -636,7 +680,7 @@ def run_baseline(
                         scaler.unscale_(optimizer)
                         norm = _check_grad(model)
                     except (FloatingPointError, RuntimeError) as exc:
-                        if balanced:
+                        if balanced or phase3:
                             _atomic_json(
                                 run_dir / "diagnostics" / "failure.json",
                                 dict(
@@ -649,8 +693,8 @@ def run_baseline(
                                 ),
                             )
                         raise
-                    if balanced:
-                        regions.append(dict(region, gradient_norm=float(norm)))
+                    if balanced or diagnose:
+                        regions.append(dict(region if balanced else {}, gradient_norm=float(norm)))
                     scaler.step(optimizer)
                     scaler.update()
                     if scheduler is not None:
@@ -677,18 +721,26 @@ def run_baseline(
                             error=None,
                         )
 
+            training_seconds = time.monotonic() - epoch_started
             with peaks.measure("validation"):
-                diagnostic = (
-                    {}
-                    if balanced and config["diagnostics"] and video_diagnostics.scheduled(epoch + 1)
-                    else None
-                )
+                diagnostic = {} if diagnose and video_diagnostics.scheduled(epoch + 1) else None
                 if diagnostic is None:
                     val_metrics = validate(model, val_loader, device, paths.training_dataset)
                 else:
                     val_metrics = validate(
                         model, val_loader, device, paths.training_dataset, diagnostic=diagnostic
                     )
+                    if phase3:
+                        from .phase3 import checked_source
+
+                        initial = checked_source(config, 0)["model_state_dict"]
+                        diagnostic["parameter_delta_from_general_l2"] = math.sqrt(
+                            sum(
+                                (p.detach().cpu().double() - initial[k]).square().sum().item()
+                                for k, p in model.named_parameters()
+                            )
+                        )
+                        del initial
                     video_diagnostics.record(run_dir, epoch + 1, model, diagnostic, regions)
             epoch_seconds = time.monotonic() - epoch_started
             record = {
@@ -704,6 +756,15 @@ def run_baseline(
             if balanced:
                 record.update(epoch_metrics(regions))
             record["stage"] = "stage1" if model_name == "wbtsn" else "training"
+            if phase3:
+                record.update(
+                    training_seconds=training_seconds,
+                    steps_per_epoch=len(train_loader),
+                    optimizer_updates=global_step,
+                    discriminator_updates=0,
+                    discriminator_lr=None,
+                    stage1_frozen_sha256=None,
+                )
             best_mae = min(best_mae, record["val_full_mae"])
             payload = _make_payload(model, optimizer, scaler, epoch, global_step, best_mae, config, scheduler)
             selection.save(primary, payload, record, winners, metric, snapshot_hash, stop)
@@ -757,6 +818,10 @@ def run_baseline(
             device=str(device),
             error=None,
         )
+        if phase3:
+            from .phase3 import training_report
+
+            _atomic_json(run_dir / "training_summary.json", training_report(run_dir, config))
         return best_path
     except BaseException as exc:
         _set_status(

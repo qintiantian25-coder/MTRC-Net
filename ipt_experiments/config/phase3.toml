@@ -1,0 +1,51 @@
+# Private opt-in matrix. Existing calibrated experiment entries are never mutated.
+[exp11_bpcnet_block]
+method = "BPCNet"
+source_experiment = "exp01_bpcnet"
+source_run = "ipt-20261221-200043"
+hashes = ["688adb49fe1861374f6f2ec75aa3afd84f270348f50932a33f64372ed8a5e9e3"]
+epochs = 20
+batch_size = 2
+patch_size = 256
+learning_rate = 3e-6
+
+[exp12_wbtsn_block]
+method = "WBTSN"
+source_experiment = "exp02_wbtsn"
+source_run = "ipt-20261221-200043"
+hashes = [
+  "907ee4b27dfcee95102d67c538e6e9e8c1e92ab716aeed5b7ebb342c6c8698d9",
+  "0ee6dd6b65012654ed3b7be1a104034390febac8abca69a7e8d608402decb041",
+]
+epochs_stage1 = 10
+epochs_stage2 = 10
+batch_size_stage1 = 2
+batch_size_stage2 = 2
+patch_size = 256
+learning_rate_stage1 = 3e-6
+learning_rate_stage2_generator = 2e-5
+learning_rate_stage2_discriminator = 2e-5
+
+[exp13_edvr_block]
+method = "EDVR"
+source_experiment = "exp03_edvr"
+source_run = "ipt-20261221-200043"
+hashes = ["137f34113f3c522bbdf5b4ab0156b7ceefa44a3634c3e0eac8cdc258ec0eebe2"]
+epochs = 20
+batch_size = 1
+patch_size = 128
+learning_rate = 1e-5
+diagnostics = true
+
+[exp14_basicvsrpp_block]
+method = "BasicVSR++"
+source_experiment = "exp09_basicvsrpp_balanced"
+source_run = "ipt-phase2-20261222T041033Z-6cf760e"
+source_epoch = 96
+source_blind_psnr = 29.0306043225
+hashes = ["b6e17fd833cd658305904eff8be661d5294d5d73c9fbacee46cd98c4a58ef599"]
+epochs = 20
+batch_size = 1
+patch_size = 256
+learning_rate = 1e-5
+diagnostics = true

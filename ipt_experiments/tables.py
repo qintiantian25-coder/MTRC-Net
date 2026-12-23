@@ -298,7 +298,7 @@ def generate_tables(paths, adaptation="none"):
         if item.get("run_id") != paths.run_id or item.get("verification_only") != verification:
             continue
         key, target = item["experiment_id"], item["severity"]
-        if key in PHASE2:
+        if key in PHASE2 or item.get("experiment", {}).get("phase3_id"):
             continue
         exp = config["experiments"][key]
         if item.get("adaptation") != adaptation:
@@ -387,7 +387,7 @@ def generate_tables(paths, adaptation="none"):
             continue
         records = []
         for key, exp in config["experiments"].items():
-            if exp.get("phase2_id"):
+            if exp.get("phase2_id") or exp.get("phase3_id"):
                 continue
             if (exp["model"] == "trcm") != (number == "V"):
                 continue

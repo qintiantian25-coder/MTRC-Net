@@ -76,7 +76,7 @@ def plan_rows(paths, ids=None, datasets=None):
             for suffix in ("blur", "sharp")
         ]
         required.append(bound.dataset_root / "val_mask")
-        if exp.get("loss") == "region_balanced_l1":
+        if exp.get("loss") == "region_balanced_l1" or exp.get("phase3_id"):
             required.append(bound.dataset_root / "train_mask")
         if exp["model"] == "trcm":
             required += [
@@ -85,6 +85,10 @@ def plan_rows(paths, ids=None, datasets=None):
                 bound.dataset_root / "train_mask",
                 bound.dataset_root / "val_mask",
             ]
+        if exp.get("phase3_id"):
+            from .phase3 import files, source_dir
+
+            required.extend(files(dict(exp, init_dir=str(source_dir(bound, exp, config)))))
         if exp.get("spynet_pretrained"):
             required.append(Path(exp["spynet_pretrained"]))
         requested = targets(bound, exp)
@@ -108,7 +112,7 @@ def plan_rows(paths, ids=None, datasets=None):
             variant=exp.get("variant", "default"),
             selection="blockv1_trc"
             if exp["model"] == "trcm"
-            else config["selection"][bound.training_dataset],
+            else exp.get("selection_metric", config["selection"][bound.training_dataset]),
             min_free_mib=minimum_memory(config, exp),
             epochs=exp.get("epochs", exp.get("epochs_stage1", 0)) + exp.get("epochs_stage2", 0),
             targets=requested,
@@ -147,6 +151,18 @@ def _choose_free_gpu(active, runtime, requested, minimum=None, pool=None):
 
 def run_job(key, paths, gpu, evaluate=False, finetune=None):
     exp = prepare(key, paths, finetune)
+    if exp.get("phase3_id"):
+        import fcntl
+
+        root = paths.run(exp)
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / ".job.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _execute_job(key, paths, gpu, evaluate, finetune, exp)
+    return _execute_job(key, paths, gpu, evaluate, finetune, exp)
+
+
+def _execute_job(key, paths, gpu, evaluate, finetune, exp):
     config = load_experiment_config()
     runtime = config["runtime"]
     if gpu == "auto":
@@ -182,6 +198,8 @@ def run_job(key, paths, gpu, evaluate=False, finetune=None):
                 if "out of memory" in str(exc).lower():
                     _set_status(status, evaluation_oom=True)
             _set_status(status, evaluations=outputs, evaluation_errors=errors)
+            if errors and exp.get("phase3_id"):
+                break
         _set_status(status, evaluation_state="failed" if errors else "completed")
         if errors:
             raise RuntimeError(f"Failed evaluations: {errors}")
@@ -252,7 +270,10 @@ def launch_all(paths, strict=False, ids=None, datasets=None, gpu="auto"):
             if not active:
                 print("Waiting for GPU memory/utilization", flush=True)
             time.sleep(runtime["poll_seconds"])
-    if not ids or any(not load_experiment_config()["experiments"][k].get("phase2_id") for k in ids):
+    if not ids or any(
+        not (e.get("phase2_id") or e.get("phase3_id"))
+        for e in (load_experiment_config()["experiments"][k] for k in ids)
+    ):
         print(f"Report: {generate_tables(paths)}")
     if failed:
         print("Failed jobs:", failed)

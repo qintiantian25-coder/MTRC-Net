@@ -137,6 +137,15 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def pooled_regions(records, region_names):
+    rows = []
+    for region in region_names:
+        count = sum(int(row[f"{region}_count"]) for row in records)
+        sse = sum(float(row[f"{region}_sse"]) for row in records)
+        rows.append(dict(region=region, pixels=count, sse=sse, pooled_psnr=_psnr_from_sse(sse, count)))
+    return rows
+
+
 def evaluate_predictions(
     experiment_id: str,
     output_root: Path,
@@ -149,6 +158,7 @@ def evaluate_predictions(
     rows=None,
     output_dir=None,
     raw_root=None,
+    by_sequence=False,
 ) -> dict[str, Path]:
     if split != "test":
         raise ValueError("Only test is allowed for formal evaluation")
@@ -190,6 +200,8 @@ def evaluate_predictions(
             )
         if raw_root:
             raw = np.load(raw_root / (relative_name + ".npy"), allow_pickle=False)
+            if by_sequence and raw.dtype != np.float32:
+                raise ValueError("Phase 3 requires float32 raw predictions")
             if raw.shape != target.shape or not np.isfinite(raw).all() or raw.min() < 0 or raw.max() > 1:
                 raise ValueError(f"Invalid floating prediction for {relative}")
             if not np.array_equal(prediction, np.rint(raw * 255).astype(np.uint8)):
@@ -263,17 +275,18 @@ def evaluate_predictions(
         writer.writerows(summary)
     pooled_path = output_dir / "pooled_metrics.csv"
     region_names = ("full", "blind", "interior", "depth_2_4", "depth_4_6", "depth_ge6", "boundary")
-    pooled_rows = []
-    for region in region_names:
-        count = sum(int(row[f"{region}_count"]) for row in records)
-        sse = sum(float(row[f"{region}_sse"]) for row in records)
-        pooled_rows.append(
-            {
-                "region": region,
-                "pixels": count,
-                "sse": sse,
-                "pooled_psnr": _psnr_from_sse(sse, count),
-            }
+    pooled_rows = pooled_regions(records, region_names)
+    if by_sequence:
+        groups = defaultdict(list)
+        for record in records:
+            groups[record["sequence"]].append(record)
+        write_csv(
+            output_dir / "per_sequence_metrics.csv",
+            [
+                dict(sequence=name, severity=severity, images=len(batch), **item)
+                for name, batch in groups.items()
+                for item in pooled_regions(batch, region_names)
+            ],
         )
     with pooled_path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(pooled_rows[0]))
@@ -393,9 +406,9 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
             for k, r in selection.report(root, experiment)[0].items()
         }
     rows = manifest.test_manifest(paths, target)
-    if experiment.get("phase2_id") and not snapshot["verification_only"]:
+    if (experiment.get("phase2_id") or experiment.get("phase3_id")) and not snapshot["verification_only"]:
         if len(rows) != 461 or any(_read_gray(Path(r["gt_path"])).shape != (512, 640) for r in rows):
-            raise ValueError("Phase two requires 461 full resolution test centers")
+            raise ValueError("Expected 461 full resolution test centers")
     dataset = "block_v1" if target in manifest.SEVERITIES else target
     hashes = {str(f): status["sha256"][str(f)] for f in files}
     ckpt = "best-" + manifest.digest(hashes)[:16]
@@ -458,6 +471,21 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         raise ValueError("Prediction provenance mismatch")
     if action == "infer":
         return out if paired else out / "predictions"
+    if experiment.get("phase3_id") and (out / "summary.json").is_file():
+        # Resuming after a later severity failed must preserve completed scores.
+        existing = json.loads((out / "summary.json").read_text())
+        if (
+            existing["checkpoint"] != hashes
+            or existing["selection"] != chosen
+            or existing["severity"] != target
+            or existing["ids_sha256"] != manifest.digest(manifest.ids(rows))
+            or existing["config_snapshot_sha256"] != sha256(root / "config_snapshot.json")
+        ):
+            raise ValueError(f"Existing Phase 3 provenance mismatch: {out}")
+        for field in ("manifest", "metrics", "per_sequence", "pooled", "config_snapshot"):
+            if sha256(existing[field]) != existing[field + "_sha256"]:
+                raise ValueError(f"Modified Phase 3 evaluation: {existing[field]}")
+        return out / "summary.json"
     if paired:
         return score_pair(
             out,
@@ -500,6 +528,7 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
             rows=rows,
             output_dir=out,
             raw_root=out / "float" if dataset == "block_v1" else None,
+            by_sequence=bool(experiment.get("phase3_id")),
         )
         if dataset == "general":
             with outputs["paper_csv"].open() as stream:
@@ -539,6 +568,14 @@ def evaluate_experiment(experiment_id, experiment, paths, target, device_name=No
         pooled_sha256=sha256(out / "pooled_metrics.csv"),
         values=values,
     )
+    if experiment.get("phase3_id"):
+        _atomic_json(out / "config_snapshot.json", snapshot)
+        for field, name in (
+            ("per_sequence", "per_sequence_metrics.csv"),
+            ("config_snapshot", "config_snapshot.json"),
+        ):
+            summary[field] = str(out / name)
+            summary[field + "_sha256"] = sha256(out / name)
     _atomic_json(out / "summary.json", summary)
     return out / "summary.json"
 
