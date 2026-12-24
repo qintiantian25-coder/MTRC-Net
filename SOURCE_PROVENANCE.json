@@ -1,0 +1,8 @@
+{
+  "created_utc": "2026-12-25T00:00:00Z",
+  "source_repo": "/root/Qtt/MTRC-IPT-Experiments",
+  "source_head": "0027e64f4c3bdb0c5ca09145c96d54f855d81838",
+  "snapshot_commit": "0027e64f4c3bdb0c5ca09145c96d54f855d81838",
+  "workspace": "/root/Qtt/MTRC-IPT-Exp16-AUX-0027e64",
+  "note": "Independent workspace for Exp16-AUX-Q / AUX-V / F; no main repo modification; no training/test performed at creation."
+}

@@ -25,6 +25,8 @@ from .training import (
     sha256,
 )
 
+RELIABILITY_MODES = ("predicted_soft", "aux_q", "aux_v", "f_decoupled")
+
 MODES = {
     "full": ("dense", True),
     "point_sampling": ("point_sampling", True),
@@ -129,8 +131,9 @@ def checkpoint_meta(trainer):
         torch_rng=torch.get_rng_state(),
         cuda_rng=torch.cuda.get_rng_state(),
     )
-    if getattr(trainer.config, "candidate_reliability", "geometry_only") == "predicted_soft":
-        metadata["candidate_reliability"] = "predicted_soft"
+    reliability = getattr(trainer.config, "candidate_reliability", "geometry_only")
+    if reliability != "geometry_only":
+        metadata["candidate_reliability"] = reliability
     return metadata
 
 
@@ -221,17 +224,21 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     else:
         trainer.global_step = 0
     before = audit(trainer)
-    if reliability == "predicted_soft":
+    if reliability in RELIABILITY_MODES:
         snapshot = json.loads((root / "config_snapshot.json").read_text())
         expected = snapshot["archive"].get("initial")
         if expected:
-            keys = (
-                ("frozen_sha256", "res_sha256")
-                if start
-                else ("frozen_sha256", "res_sha256", "trainable_sha256")
-            )
+            if reliability in ("aux_q", "aux_v"):
+                # aux_proj is a new zero-initialized parameter absent from H0;
+                # frozen/res/buffers and all original core parameters are checked
+                # by the runner via core identity.
+                keys = ("frozen_sha256", "res_sha256")
+            elif start:
+                keys = ("frozen_sha256", "res_sha256")
+            else:
+                keys = ("frozen_sha256", "res_sha256", "trainable_sha256")
             if any(before[k] != expected[k] for k in keys):
-                raise RuntimeError("Stage-3 initial weights differ from Exp07")
+                raise RuntimeError("Stage-3 initial weights differ from Exp07/H0")
     if full and start:
         initial = json.loads((root / "parameters_start_0.json").read_text())
         if any(before[k] != initial[k] for k in ("res_sha256", "frozen_sha256")):
@@ -240,7 +247,7 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     print(f"IPT Trainer_BlockV1 MTRCNet {config.ablation_mode} start={start} paper_l1 paper_fill")
     for epoch in range(start, config.num_epochs):
         meter = None
-        if reliability == "predicted_soft":
+        if reliability in RELIABILITY_MODES:
             from .exp15_training import EpochMeter
 
             meter = EpochMeter(trainer, epoch + 1)

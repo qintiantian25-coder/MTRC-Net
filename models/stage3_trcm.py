@@ -85,7 +85,7 @@ def neighbor_slots(T, ks):
 class TRCMResidualHead(nn.Module):
 
 
-    def __init__(self, in_ch, bias=True):
+    def __init__(self, in_ch, bias=True, aux_in_ch=0):
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, 32, 3, padding=1, bias=bias), nn.ReLU(inplace=True),
@@ -96,9 +96,31 @@ class TRCMResidualHead(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
         if self.net[-1].bias is not None:
             nn.init.zeros_(self.net[-1].bias)
+        self.aux_in_ch = int(aux_in_ch)
+        self.aux_proj = None
+        if self.aux_in_ch > 0:
+            # Zero-initialized auxiliary projection, no bias.  Preserve the
+            # original construction RNG sequence for every architecture.
+            rng_state = torch.get_rng_state()
+            try:
+                self.aux_proj = nn.Conv2d(self.aux_in_ch, 32, 3, padding=1, bias=False)
+                nn.init.zeros_(self.aux_proj.weight)
+            finally:
+                torch.set_rng_state(rng_state)
 
-    def forward(self, x):
-        return torch.tanh(self.net(x))
+    def forward(self, x, aux=None):
+        if self.aux_proj is None:
+            return torch.tanh(self.net(x))
+        if aux is None:
+            raise ValueError('Auxiliary head requires aux input')
+        if aux.shape != (x.shape[0], self.aux_in_ch, x.shape[-2], x.shape[-1]):
+            raise ValueError(f'Bad aux shape {tuple(aux.shape)} for x {tuple(x.shape)}')
+        h = self.net[0](x) + self.aux_proj(aux)
+        h = self.net[1](h)
+        h = self.net[2](h)
+        h = self.net[3](h)
+        h = self.net[4](h)
+        return torch.tanh(h)
 
 
 TrcHead = TRCMResidualHead
@@ -165,7 +187,9 @@ class TRCM(nn.Module):
         res = self.owner._res_baseline
         if res is None:
             raise RuntimeError('TRCM 未拿到 Y_Res 基线 —— res_conv2 的 hook 失效')
-        if getattr(self.owner, 'candidate_reliability', 'geometry_only') == 'predicted_soft':
+        rel_mode = getattr(self.owner, 'candidate_reliability', 'geometry_only')
+        aux_input = None
+        if rel_mode == 'predicted_soft':
             from .candidate_reliability import weights
             source = self.owner._neighbor_probs
             self.owner._neighbor_probs = None
@@ -173,9 +197,30 @@ class TRCM(nn.Module):
             if getattr(self, 'capture_reliability', False):
                 self.last['reliability'] = (source, p, vgeo, reliability)
             vgeo = reliability
-        x_trc = compose_trcm_features(v36, res, vgeo, self.explicit_differences)
+        elif rel_mode in ('aux_q', 'aux_v', 'f_decoupled'):
+            from .candidate_reliability import weights
+            source = self.owner._neighbor_probs
+            self.owner._neighbor_probs = None
+            p, reliability = weights(bw, source, fx, vgeo, idx)
+            if getattr(self, 'capture_reliability', False):
+                self.last['reliability'] = (source, p, vgeo, reliability)
+            if rel_mode == 'aux_q':
+                aux_input = (vgeo * p).detach()                   # Q = V * P_pred
+                self.last['aux_input'] = aux_input
+            elif rel_mode == 'aux_v':
+                aux_input = vgeo.detach()                          # repeated geometry V
+                self.last['aux_input'] = aux_input
+            # f_decoupled uses reliability in the second 36 channels below
+        if rel_mode == 'f_decoupled':
+            feat = (v36 - res) if self.explicit_differences else v36
+            x_trc = torch.cat([feat * vgeo, reliability], dim=1)  # [D_geo, V*(1-P)]
+        else:
+            x_trc = compose_trcm_features(v36, res, vgeo, self.explicit_differences)
 
-        dT = self.head(x_trc)                                         # [b,1,H,W]，tanh
+        if aux_input is not None:
+            dT = self.head(x_trc, aux=aux_input)
+        else:
+            dT = self.head(x_trc)                                      # [b,1,H,W]，tanh
         self.owner._trc_delta = dT
         self.owner._trc_candidate = res + dT
 
@@ -193,7 +238,9 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
         T, ks = config.num_seq, config.us_kernel_size
         n_nei = len(neighbor_slots(T, ks)[0])
 
-        self.trc_head = TRCMResidualHead(2 * n_nei, bias=config.bias)
+        self.candidate_reliability = getattr(config, 'candidate_reliability', 'geometry_only')
+        aux_in_ch = 36 if self.candidate_reliability in ('aux_q', 'aux_v') else 0
+        self.trc_head = TRCMResidualHead(2 * n_nei, bias=config.bias, aux_in_ch=aux_in_ch)
 
         self._res_baseline = None
         self._trc_delta = None
@@ -213,11 +260,11 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
             explicit_differences=getattr(config, 'trcm_explicit_differences', True),
         )
         self.fdf = self.fdf_trc
-        self.candidate_reliability = getattr(config, 'candidate_reliability', 'geometry_only')
-        if self.candidate_reliability == 'predicted_soft' and (
+        if self.candidate_reliability in (
+                'predicted_soft', 'aux_q', 'aux_v', 'f_decoupled') and (
                 T != 5 or ks != 3 or self.fdf.sampling_mode != 'dense'
                 or not self.fdf.explicit_differences or self.bwarp.scale != 1):
-            raise ValueError('Exp15 requires the full dense TRCM')
+            raise ValueError('Reliability modes require the full dense TRCM')
         self.trcm_enabled = True
         self.mgtrc = True
 
@@ -246,7 +293,8 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
         self._res_baseline = out
 
     def forward(self, x, F, f, KD, blind_mask=None, detect_mode='detect_gate'):
-        if self.candidate_reliability == 'predicted_soft':
+        if self.candidate_reliability in (
+                'predicted_soft', 'aux_q', 'aux_v', 'f_decoupled'):
             from .candidate_reliability import neighbor_probabilities
             self._neighbor_probs = neighbor_probabilities(self, x)
         out = super().forward(x, F, f, KD, blind_mask=blind_mask, detect_mode=detect_mode)
@@ -293,9 +341,10 @@ def build_trcm_init_ckpt(v2_ckpt, config, device='cpu'):
 
 
     ck = torch.load(v2_ckpt, map_location='cpu', weights_only=False)
+    aux_in_ch = 36 if getattr(config, 'candidate_reliability', 'geometry_only') in ('aux_q', 'aux_v') else 0
     head_sd = {f'trc_head.{k}': v.detach().cpu().clone()
                for k, v in TRCMResidualHead(2 * (config.num_seq - 1) * config.us_kernel_size ** 2,
-                                            bias=config.bias).state_dict().items()}
+                                            bias=config.bias, aux_in_ch=aux_in_ch).state_dict().items()}
     sd = dict(ck['model_R_state_dict'])
     dup = set(sd) & set(head_sd)
     assert not dup, f'trc_head 的 key 与既有 key 撞名：{sorted(dup)[:5]}'
