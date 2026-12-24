@@ -6,6 +6,7 @@ import math
 import os
 import random
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -119,7 +120,7 @@ def checkpoint_meta(trainer):
     rng = np.random.get_state()
     if trainer.config.ablation_mode == "full":
         rng = (rng[0], rng[1].tolist(), *rng[2:])
-    return dict(
+    metadata = dict(
         variant=trainer.config.ablation_mode,
         best_blockv1_trc=trainer.best_blockv1_trc,
         best_blockv1_trc_epoch=trainer.best_blockv1_trc_epoch,
@@ -128,12 +129,18 @@ def checkpoint_meta(trainer):
         torch_rng=torch.get_rng_state(),
         cuda_rng=torch.cuda.get_rng_state(),
     )
+    if getattr(trainer.config, "candidate_reliability", "geometry_only") == "predicted_soft":
+        metadata["candidate_reliability"] = "predicted_soft"
+    return metadata
 
 
 def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     from training.train_blockv1 import Trainer_BlockV1
 
     config = trainer.config
+    reliability = getattr(config, "candidate_reliability", "geometry_only")
+    if reliability != getattr(trainer.model.restoration_network, "candidate_reliability", "geometry_only"):
+        raise ValueError("Candidate reliability mode mismatch")
     verify(trainer.model, config, config.ablation_mode)
     if type(trainer) is not Trainer_BlockV1 or not trainer.freeze_iman or not trainer.freeze_detector:
         raise RuntimeError("Expected frozen Stage-3 Trainer_BlockV1")
@@ -197,6 +204,7 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
         )
         if (
             not trainer.resume_state_restored
+            or state.get("candidate_reliability", "geometry_only") != reliability
             or state["variant"] != config.ablation_mode
             or not state["optimizer_R_state_dict"]["state"]
             or not state["scheduler_R_state_dict"]
@@ -213,6 +221,17 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     else:
         trainer.global_step = 0
     before = audit(trainer)
+    if reliability == "predicted_soft":
+        snapshot = json.loads((root / "config_snapshot.json").read_text())
+        expected = snapshot["archive"].get("initial")
+        if expected:
+            keys = (
+                ("frozen_sha256", "res_sha256")
+                if start
+                else ("frozen_sha256", "res_sha256", "trainable_sha256")
+            )
+            if any(before[k] != expected[k] for k in keys):
+                raise RuntimeError("Stage-3 initial weights differ from Exp07")
     if full and start:
         initial = json.loads((root / "parameters_start_0.json").read_text())
         if any(before[k] != initial[k] for k in ("res_sha256", "frozen_sha256")):
@@ -220,6 +239,11 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
     _atomic_json(root / f"parameters_start_{start}.json", before)
     print(f"IPT Trainer_BlockV1 MTRCNet {config.ablation_mode} start={start} paper_l1 paper_fill")
     for epoch in range(start, config.num_epochs):
+        meter = None
+        if reliability == "predicted_soft":
+            from .exp15_training import EpochMeter
+
+            meter = EpochMeter(trainer, epoch + 1)
         _set_status(
             root / "status.json",
             epoch=epoch + 1,
@@ -230,7 +254,7 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
         t0 = time.monotonic()
         step = trainer.global_step
         trainer.ipt_losses = []
-        with peaks.measure("training"):
+        with peaks.measure("training"), meter.measure("training") if meter else nullcontext():
             trainer.global_step = trainer.train(train_loader, train_log, step)
         if not trainer.ipt_losses or trainer.global_step <= step:
             raise RuntimeError("No finite Stage-3 updates")
@@ -252,7 +276,7 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
             val_trc=None,
         )
         if epoch == 0 or (epoch + 1) % config.val_period == 0 or epoch + 1 == config.num_epochs:
-            with peaks.measure("validation"):
+            with peaks.measure("validation"), meter.measure("validation") if meter else nullcontext():
                 result = trainer.validate(val_loader, val_log, epoch)
             record.update(val_psnr=result["val_psnr"], val_trc=result["blockv1_val_trc"])
             if not all(math.isfinite(record[k]) for k in ("val_psnr", "val_trc")):

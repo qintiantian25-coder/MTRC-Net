@@ -151,6 +151,9 @@ class Config:
         self.resume_iman_lr_match_r = parser.getboolean(
             "training", "resume_iman_lr_match_r", fallback=False)
         self.ipt_experiment_id = parser.get("training", "ipt_experiment_id", fallback="")
+        self.candidate_reliability = parser.get("exp15", "candidate_reliability", fallback="geometry_only")
+        if self.candidate_reliability not in ("geometry_only", "predicted_soft"):
+            raise ValueError(f"Invalid candidate_reliability={self.candidate_reliability!r}")
         self.ablation_mode = parser.get("training", "ablation_mode", fallback="full")
         self.trcm_sampling_mode = parser.get(
             "training", "trcm_sampling_mode", fallback="dense"

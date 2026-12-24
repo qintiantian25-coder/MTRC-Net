@@ -165,6 +165,14 @@ class TRCM(nn.Module):
         res = self.owner._res_baseline
         if res is None:
             raise RuntimeError('TRCM 未拿到 Y_Res 基线 —— res_conv2 的 hook 失效')
+        if getattr(self.owner, 'candidate_reliability', 'geometry_only') == 'predicted_soft':
+            from .candidate_reliability import weights
+            source = self.owner._neighbor_probs
+            self.owner._neighbor_probs = None
+            p, reliability = weights(bw, source, fx, vgeo, idx)
+            if getattr(self, 'capture_reliability', False):
+                self.last['reliability'] = (source, p, vgeo, reliability)
+            vgeo = reliability
         x_trc = compose_trcm_features(v36, res, vgeo, self.explicit_differences)
 
         dT = self.head(x_trc)                                         # [b,1,H,W]，tanh
@@ -205,6 +213,11 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
             explicit_differences=getattr(config, 'trcm_explicit_differences', True),
         )
         self.fdf = self.fdf_trc
+        self.candidate_reliability = getattr(config, 'candidate_reliability', 'geometry_only')
+        if self.candidate_reliability == 'predicted_soft' and (
+                T != 5 or ks != 3 or self.fdf.sampling_mode != 'dense'
+                or not self.fdf.explicit_differences or self.bwarp.scale != 1):
+            raise ValueError('Exp15 requires the full dense TRCM')
         self.trcm_enabled = True
         self.mgtrc = True
 
@@ -233,6 +246,9 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
         self._res_baseline = out
 
     def forward(self, x, F, f, KD, blind_mask=None, detect_mode='detect_gate'):
+        if self.candidate_reliability == 'predicted_soft':
+            from .candidate_reliability import neighbor_probabilities
+            self._neighbor_probs = neighbor_probabilities(self, x)
         out = super().forward(x, F, f, KD, blind_mask=blind_mask, detect_mode=detect_mode)
         (output, warped_X, anchor, blind_res, blind_gate, final_blind_mask,
          base_output, blind_detect, res, fdf_output, base_fill) = out
