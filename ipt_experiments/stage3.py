@@ -33,6 +33,19 @@ MODES = {
     "without_explicit_differences": ("dense", False),
 }
 
+# Four pre-registered matched controls built on the final AUX-Q H0/recipe.
+# Each differs from AUX-Q by exactly one mechanism flag.
+MATCHED_CONTROLS = {
+    "exp16_learned_direct": dict(
+        sampling="dense", explicit=True, reconstruction="direct", zero_flow=False),
+    "exp16_point_sampling_1x1": dict(
+        sampling="point_sampling", explicit=True, reconstruction="residual", zero_flow=False),
+    "exp16_without_explicit_differences": dict(
+        sampling="dense", explicit=False, reconstruction="residual", zero_flow=False),
+    "exp16_zero_flow_sampling": dict(
+        sampling="dense", explicit=True, reconstruction="residual", zero_flow=True),
+}
+
 
 def check_files(root):
     recorded = json.loads((root / "stage3_hashes.json").read_text())
@@ -59,23 +72,47 @@ def res_hash(model):
 
 
 def verify(model, config, variant):
-    if (variant == "full" or getattr(config, "ipt_experiment_id", "") == FULL) and (
-        variant != "full"
-        or getattr(config, "ipt_experiment_id", "") != FULL
-        or (config.seed, config.s2_blockv1_central_size, config.val_period) != (1234, 128, 5)
-        or not config.use_amp
-        or config.amp_dtype != "bf16"
-        or config.grad_clip_norm != 0.5
-        or config.lr != 5e-5
-        or (config.trcm_sampling_mode, config.trcm_explicit_differences) != MODES[variant]
-    ):
-        raise RuntimeError("Invalid Exp07 configuration")
+    ctrl = str(getattr(config, "matched_control", "") or "")
+    if ctrl:
+        if ctrl not in MATCHED_CONTROLS or variant != "full":
+            raise RuntimeError(f"Unknown matched control {ctrl!r} / variant {variant!r}")
+        spec = MATCHED_CONTROLS[ctrl]
+        expected = (spec["sampling"], spec["explicit"], spec["reconstruction"], spec["zero_flow"])
+        if (
+            getattr(config, "candidate_reliability", "geometry_only") != "aux_q"
+            or (config.seed, config.s2_blockv1_central_size, config.val_period) != (1234, 128, 5)
+            or not config.use_amp or config.amp_dtype != "bf16"
+            or config.grad_clip_norm != 0.5 or config.lr != 5e-5
+            or (config.trcm_sampling_mode, config.trcm_explicit_differences,
+                getattr(config, "reconstruction_mode", "residual"),
+                getattr(config, "trcm_zero_motion_flow", False)) != expected
+        ):
+            raise RuntimeError(f"Invalid matched-control configuration: {ctrl}")
+    else:
+        expected = (*MODES.get(variant, (None, None)), "residual", False)
+        if (variant == "full" or getattr(config, "ipt_experiment_id", "") == FULL) and (
+            variant != "full"
+            or getattr(config, "ipt_experiment_id", "") != FULL
+            or (config.seed, config.s2_blockv1_central_size, config.val_period) != (1234, 128, 5)
+            or not config.use_amp
+            or config.amp_dtype != "bf16"
+            or config.grad_clip_norm != 0.5
+            or config.lr != 5e-5
+            or (config.trcm_sampling_mode, config.trcm_explicit_differences,
+                getattr(config, "reconstruction_mode", "residual"),
+                getattr(config, "trcm_zero_motion_flow", False)) != expected
+        ):
+            raise RuntimeError("Invalid Exp07 configuration")
     trcm = model.restoration_network.trcm_module
+    rn = model.restoration_network
     if (
         type(model).__name__ != "MTRCNet"
         or config.ablation_mode != variant
-        or (trcm.sampling_mode, trcm.explicit_differences) != MODES[variant]
+        or (trcm.sampling_mode, trcm.explicit_differences,
+            getattr(trcm, "reconstruction_mode", "residual"),
+            getattr(rn, "trcm_zero_motion_flow", False)) != expected
         or (trcm.num_seq, trcm.ks, trcm.head.net[0].in_channels) != (5, 3, 72)
+        or getattr(trcm.head, "reconstruction_mode", "residual") != expected[2]
         or model.mtrc_fusion_mode != "paper_fill"
         or config.s2_trc_loss_mode != "paper_l1"
         or config.s2_trc_lambda0 != 0.2
@@ -84,6 +121,11 @@ def verify(model, config, variant):
         or config.test_checkpoint_strategy != "blockv1_trc"
     ):
         raise RuntimeError(f"Stage-3 protocol mismatch for {variant}")
+    if ctrl:
+        head = trcm.head
+        if (head.aux_proj is None or head.aux_proj.bias is not None
+                or head.aux_in_ch != 36 or head.net[0].bias is None):
+            raise RuntimeError(f"Matched control head mismatch for {ctrl}")
 
 
 def audit(trainer):
@@ -281,6 +323,9 @@ def fit(trainer, train_loader, val_loader, train_log, val_log, start):
             train_loss=float(np.mean(trainer.ipt_losses)),
             val_psnr=None,
             val_trc=None,
+            val_loss_name=('val_L_direct'
+                           if getattr(config, 'reconstruction_mode', 'residual') == 'direct'
+                           else 'val_L_TRC'),
         )
         if epoch == 0 or (epoch + 1) % config.val_period == 0 or epoch + 1 == config.num_epochs:
             with peaks.measure("validation"), meter.measure("validation") if meter else nullcontext():

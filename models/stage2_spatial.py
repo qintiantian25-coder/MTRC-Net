@@ -89,6 +89,10 @@ class BRNet_SemanticStage2_Spatial(BRNet_SemanticStage2):
 
         return self.SRB_blocks
 
+    def _prepare_fx(self, fx):
+        """Hook point for opt-in final-flow interventions; default identity."""
+        return fx
+
     # ------------------------------------------------------------------ forward
     def forward(self, x, F, f, KD, blind_mask=None, detect_mode='detect_gate'):
 
@@ -132,6 +136,7 @@ class BRNet_SemanticStage2_Spatial(BRNet_SemanticStage2):
         _, warped_X_pre = self.bwarp(x, f_X_initial)
         feat_to_cat = torch.cat([f_g, warped_X_pre, x[:, :, T // 2:T // 2 + 1, :, :].repeat([1, 1, T, 1, 1])], dim=1)
         f_X_final = self.f_conv3(feat_to_cat)
+        f_X_final = self._prepare_fx(f_X_final)
         _, warped_X = self.bwarp(x, f_X_final)
         fdf_output = self.fdf(warped_X, KR)
 

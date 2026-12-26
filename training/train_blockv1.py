@@ -94,6 +94,12 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
                            blind_pixels, non_blind_pixels):
         mode = str(getattr(self.config, 's2_trc_loss_mode', 'legacy')).lower()
         if mode in ('paper', 'paper_l1', 'l1'):
+            if str(getattr(self.config, 'reconstruction_mode', 'residual')).lower() == 'direct':
+                rn = self.model.restoration_network
+                y_direct = getattr(rn, '_trc_direct', None)
+                if y_direct is None:
+                    raise RuntimeError('Direct reconstruction loss requires a direct head forward')
+                return self._paper_direct_loss(y_direct, res, gt_center_2d, blind_mask_2d)
             return self._paper_trc_loss(delta_T, res, gt_center_2d, blind_mask_2d)
 
         dev, dt = delta_T.device, delta_T.dtype
@@ -198,6 +204,61 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
                 n_OmegaT=int(n_pos),
                 n_Omega_bar_T=int(n_zero),
                 mode='paper_l1',
+                region_mode=region_mode,
+            )
+        return total
+
+    def _paper_direct_loss(self, y_direct, res, gt_center_2d, blind_mask_2d):
+        """Learned Direct Reconstruction loss (same regions/weights as paper_l1).
+
+        L_direct = mean_{Omega_T}|Y_direct - GT|
+                 + lambda0 * mean_{Omega_bar_T}|Y_direct - clamp(Y_Res,0,1)|.
+        It is algebraically equivalent to paper_l1 with
+        delta_T = Y_direct - clamp(Y_Res,0,1), but is evaluated directly on the
+        absolute sigmoid output to keep the direct parameterization explicit.
+        """
+        dev, dt = y_direct.device, y_direct.dtype
+        base = (blind_mask_2d > 0.5).to(dtype=dt)
+        region_mode = str(getattr(self.config, 's2_trc_region_mode', 'blind')).lower()
+        if region_mode == 'block_interior':
+            b_np = blind_mask_2d.detach().to('cpu').numpy()[:, 0]
+            gate_np, _ = _np_blind_region_gate(b_np)
+            base = torch.from_numpy(gate_np.astype(np.float32)).unsqueeze(1).to(
+                device=dev, dtype=dt)
+        elif region_mode != 'blind':
+            raise ValueError(f'unknown s2_trc_region_mode: {region_mode!r}')
+
+        _cs = int(getattr(self.config, 's2_blockv1_central_size', 0) or 0)
+        if _cs > 0 and _cs < base.shape[-1]:
+            H, W = base.shape[-2], base.shape[-1]
+            y0, x0 = (H - _cs) // 2, (W - _cs) // 2
+            win = torch.zeros_like(base)
+            win[..., y0:y0 + _cs, x0:x0 + _cs] = 1.0
+        else:
+            win = torch.ones_like(base)
+
+        omega = base * win
+        omega_bar = (1.0 - base) * win
+        y_res = res.clamp(0.0, 1.0)
+        lam0 = float(getattr(self.config, 's2_trc_lambda0', 0.2))
+        zero = torch.zeros((), device=dev, dtype=dt)
+        n_pos = float(omega.sum())
+        n_zero = float(omega_bar.sum())
+        l_pos = (((y_direct - gt_center_2d).abs() * omega).sum() / max(n_pos, 1.0)
+                 if n_pos > 0 else zero)
+        l_zero = (((y_direct - y_res).abs() * omega_bar).sum() / max(n_zero, 1.0)
+                  if n_zero > 0 else zero)
+        total = l_pos + lam0 * l_zero
+        self._bv1_last_L_TRC = total
+        self._bv1_last_L_direct = total
+        with torch.no_grad():
+            self._bv1_last_parts = dict(
+                L_target=float(l_pos.detach()),
+                L_zero=float(l_zero.detach()),
+                lambda0=lam0,
+                n_OmegaT=int(n_pos),
+                n_Omega_bar_T=int(n_zero),
+                mode='direct_l1',
                 region_mode=region_mode,
             )
         return total
@@ -484,6 +545,9 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
 
         self._bv1_val = dict(val_trc=val_trc, regions=out, dT=dts, dT_strata=d2s,
                              struct=struct, deploy=fs, gate=gc,
+                             loss_name=('val_L_direct'
+                                        if getattr(self.config, 'reconstruction_mode', 'residual') == 'direct'
+                                        else 'val_L_TRC'),
                              backbone_sha256=self.temporal_backbone_sha256())
         try:
             with open(os.path.join(self.config.save_dir, f'bv1_val_e{epoch + 1:04d}.json'),
@@ -500,5 +564,6 @@ class Trainer_BlockV1(Trainer_SemanticStage2):
             'res_blind_psnr': out.get('all_blind', {}).get('psnr_res'),
             'mgdf_blind_psnr': None,
             'blockv1_val_trc': val_trc,
+            'blockv1_val_loss_name': self._bv1_val['loss_name'],
             'blockv1_regions': out,
         }

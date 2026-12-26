@@ -130,7 +130,8 @@ class MTRCNet(MTRCNetCore):
         if isinstance(out, dict) and 'blind_detect' in out:
             rn = self.restoration_network
             self._bv1_cache = dict(blind_detect=out['blind_detect'], res=out['res'],
-                                   delta_T=rn._trc_delta, delta_T_res=rn._res_baseline)
+                                   delta_T=rn._trc_delta, delta_T_res=rn._res_baseline,
+                                   direct=rn._trc_direct)
             if self.mtrc_fusion_mode in ('paper', 'paper_fill', 'paper_block'):
                 fused = self._paper_fusion()
                 if fused is not None:
@@ -158,8 +159,17 @@ class MTRCNet(MTRCNetCore):
         else:
             b_pred = (c['blind_detect'] >= self.mtrc_detect_threshold).float()
             m_b = b_pred
-        d_t = c['delta_T']
         y_res = c['res'].clamp(0.0, 1.0)
+        y_direct = c.get('direct')
+        if y_direct is not None:
+            # Learned Direct Reconstruction: predict absolute intensity inside
+            # M_b; outside M_b the output is strictly Y_Res.
+            d_t = y_direct - y_res
+            y_final = (y_res + m_b * d_t).clamp(0.0, 1.0)
+            return dict(R_raw=c['res'], Y_Res=y_res, delta_T=d_t,
+                        Y_direct=y_direct,
+                        B_pred=b_pred, M_b=m_b, Y_final=y_final)
+        d_t = c['delta_T']
         y_final = (y_res + m_b * d_t).clamp(0.0, 1.0)
         return dict(R_raw=c['res'], Y_Res=y_res, delta_T=d_t,
                     B_pred=b_pred, M_b=m_b, Y_final=y_final)
@@ -220,6 +230,7 @@ class MTRCNet(MTRCNetCore):
             if f is None:
                 return None
             return dict(R_raw=f['R_raw'], Y_Res=f['Y_Res'], delta_T=f['delta_T'],
+                        Y_direct=f.get('Y_direct'),
                         B_pred=f['B_pred'], M_b=f['M_b'], M_blind=f['M_b'],
                         M_block_pred=f['M_b'],
                         Y_final=f['Y_final'], Y_Block=f['Y_final'])

@@ -168,6 +168,18 @@ class Config:
         self.trcm_explicit_differences = parser.getboolean(
             "training", "trcm_explicit_differences", fallback=True
         )
+        self.reconstruction_mode = parser.get(
+            "training", "reconstruction_mode", fallback="residual"
+        ).strip().lower()
+        if self.reconstruction_mode not in ("residual", "direct"):
+            raise ValueError(f"Invalid reconstruction_mode={self.reconstruction_mode!r}")
+        self.trcm_zero_motion_flow = parser.getboolean(
+            "training", "trcm_zero_motion_flow", fallback=False
+        )
+        self.matched_control = parser.get(
+            "exp16", "matched_control",
+            fallback=parser.get("training", "matched_control", fallback=""),
+        ).strip()
         self.checkpoint_psnr_tolerance = float(parser.get("training", "checkpoint_psnr_tolerance", fallback="1e-4"))
         self.checkpoint_blind_l1_tolerance = float(parser.get("training", "checkpoint_blind_l1_tolerance", fallback="1e-6"))
 

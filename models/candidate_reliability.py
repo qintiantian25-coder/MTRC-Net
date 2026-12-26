@@ -33,13 +33,14 @@ def neighbor_probabilities(rn, x):
 
 
 @torch.no_grad()
-def weights(warp, source, fx, geometry, indices):
+def weights(warp, source, fx, geometry, indices, tap_sampler=None):
     # Keep the flow dtype, autocast context and backwarp grid of the image path.
     # Interpolating the complement too preserves exactly saturated all-blind
     # windows even if the four floating-point interpolation weights sum to < 1.
     bad, good = warp.flow_only(torch.cat((source, 1 - source), dim=1), fx.detach()).chunk(2, dim=1)
     aligned = torch.where((good == 0) & (bad > 1 - 1e-6), 1.0, bad.clamp(0, 1))
-    p = unfold_taps(aligned, 3).index_select(-1, indices)[:, 0].permute(0, 3, 1, 2)
+    sampler = unfold_taps if tap_sampler is None else tap_sampler
+    p = sampler(aligned, 3).index_select(-1, indices)[:, 0].permute(0, 3, 1, 2)
     return p, (geometry * (1 - p)).detach()
 
 

@@ -85,14 +85,18 @@ def neighbor_slots(T, ks):
 class TRCMResidualHead(nn.Module):
 
 
-    def __init__(self, in_ch, bias=True, aux_in_ch=0):
+    def __init__(self, in_ch, bias=True, aux_in_ch=0, reconstruction_mode='residual'):
         super().__init__()
+        self.reconstruction_mode = str(reconstruction_mode).strip().lower()
+        if self.reconstruction_mode not in ('residual', 'direct'):
+            raise ValueError(f'Unsupported reconstruction_mode={self.reconstruction_mode!r}')
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, 32, 3, padding=1, bias=bias), nn.ReLU(inplace=True),
             nn.Conv2d(32, 16, 3, padding=1, bias=bias), nn.ReLU(inplace=True),
             nn.Conv2d(16, 1, 3, padding=1, bias=bias),
         )
-
+        # net[0] owns the only bias of the residual/direct predictor.  aux_proj
+        # is a separate bias-free projection added once before ReLU1.
         nn.init.zeros_(self.net[-1].weight)
         if self.net[-1].bias is not None:
             nn.init.zeros_(self.net[-1].bias)
@@ -110,17 +114,23 @@ class TRCMResidualHead(nn.Module):
 
     def forward(self, x, aux=None):
         if self.aux_proj is None:
-            return torch.tanh(self.net(x))
-        if aux is None:
-            raise ValueError('Auxiliary head requires aux input')
-        if aux.shape != (x.shape[0], self.aux_in_ch, x.shape[-2], x.shape[-1]):
-            raise ValueError(f'Bad aux shape {tuple(aux.shape)} for x {tuple(x.shape)}')
-        h = self.net[0](x) + self.aux_proj(aux)
-        h = self.net[1](h)
-        h = self.net[2](h)
-        h = self.net[3](h)
-        h = self.net[4](h)
-        return torch.tanh(h)
+            z = self.net(x)
+        else:
+            if aux is None:
+                raise ValueError('Auxiliary head requires aux input')
+            if aux.shape != (x.shape[0], self.aux_in_ch, x.shape[-2], x.shape[-1]):
+                raise ValueError(f'Bad aux shape {tuple(aux.shape)} for x {tuple(x.shape)}')
+            # net[0] contains bias=True; aux_proj has bias=False.  The bias is
+            # applied exactly once here.
+            h = self.net[0](x) + self.aux_proj(aux)
+            h = self.net[1](h)
+            h = self.net[2](h)
+            h = self.net[3](h)
+            h = self.net[4](h)
+            z = h
+        if self.reconstruction_mode == 'direct':
+            return torch.sigmoid(z)
+        return torch.tanh(z)
 
 
 TrcHead = TRCMResidualHead
@@ -133,7 +143,8 @@ class TRCM(nn.Module):
 
 
     def __init__(self, inner, owner, head, num_seq, ks,
-                 sampling_mode='dense', explicit_differences=True):
+                 sampling_mode='dense', explicit_differences=True,
+                 reconstruction_mode='residual'):
         super().__init__()
         self.inner = inner
 
@@ -144,8 +155,11 @@ class TRCM(nn.Module):
         self.ks = int(ks)
         self.sampling_mode = str(sampling_mode)
         self.explicit_differences = bool(explicit_differences)
+        self.reconstruction_mode = str(reconstruction_mode).strip().lower()
         if self.sampling_mode not in ('dense', 'point_sampling'):
             raise ValueError(f'Unsupported TRCM sampling mode: {self.sampling_mode!r}')
+        if self.reconstruction_mode not in ('residual', 'direct'):
+            raise ValueError(f'Unsupported TRCM reconstruction mode: {self.reconstruction_mode!r}')
         self._fx = None
         self.last = {}
         self.nei, self.c0, self.c1 = neighbor_slots(self.num_seq, self.ks)
@@ -160,6 +174,8 @@ class TRCM(nn.Module):
             raise RuntimeError('TRCM 未拿到 f_X_final —— f_conv3 的 hook 失效')
         T = self.num_seq
         c_base = torch.sigmoid(fx[:, 2:3])
+        # The network's channel 3 is the raw log-scale.  Apply exp exactly once;
+        # delta is already the positive photometric scale used everywhere.
         delta = torch.exp(fx[:, CH_DELTA:CH_DELTA + 1])
 
         warped_corr = warped_X * delta
@@ -193,7 +209,9 @@ class TRCM(nn.Module):
             from .candidate_reliability import weights
             source = self.owner._neighbor_probs
             self.owner._neighbor_probs = None
-            p, reliability = weights(bw, source, fx, vgeo, idx)
+            p, reliability = ((weights(bw, source, fx, vgeo, idx)
+                               if tap_sampler is unfold_taps else
+                               weights(bw, source, fx, vgeo, idx, tap_sampler=tap_sampler)))
             if getattr(self, 'capture_reliability', False):
                 self.last['reliability'] = (source, p, vgeo, reliability)
             vgeo = reliability
@@ -201,7 +219,9 @@ class TRCM(nn.Module):
             from .candidate_reliability import weights
             source = self.owner._neighbor_probs
             self.owner._neighbor_probs = None
-            p, reliability = weights(bw, source, fx, vgeo, idx)
+            p, reliability = ((weights(bw, source, fx, vgeo, idx)
+                               if tap_sampler is unfold_taps else
+                               weights(bw, source, fx, vgeo, idx, tap_sampler=tap_sampler)))
             if getattr(self, 'capture_reliability', False):
                 self.last['reliability'] = (source, p, vgeo, reliability)
             if rel_mode == 'aux_q':
@@ -218,11 +238,25 @@ class TRCM(nn.Module):
             x_trc = compose_trcm_features(v36, res, vgeo, self.explicit_differences)
 
         if aux_input is not None:
-            dT = self.head(x_trc, aux=aux_input)
+            out = self.head(x_trc, aux=aux_input)
         else:
-            dT = self.head(x_trc)                                      # [b,1,H,W]，tanh
-        self.owner._trc_delta = dT
-        self.owner._trc_candidate = res + dT
+            out = self.head(x_trc)
+
+        if self.reconstruction_mode == 'direct':
+            # Direct reconstruction predicts the absolute image intensity in
+            # (0,1).  Store the effective residual against Y_Res so the legacy
+            # fusion identity and diagnostics remain explicit and exact.
+            y_res = res.clamp(0.0, 1.0)
+            y_direct = out
+            dT = y_direct - y_res
+            self.owner._trc_direct = y_direct
+            self.owner._trc_delta = dT
+            self.owner._trc_candidate = y_res + dT
+        else:
+            dT = out
+            self.owner._trc_direct = None
+            self.owner._trc_delta = dT
+            self.owner._trc_candidate = res + dT
 
         return self.owner._trc_candidate
 
@@ -240,11 +274,18 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
 
         self.candidate_reliability = getattr(config, 'candidate_reliability', 'geometry_only')
         aux_in_ch = 36 if self.candidate_reliability in ('aux_q', 'aux_v') else 0
-        self.trc_head = TRCMResidualHead(2 * n_nei, bias=config.bias, aux_in_ch=aux_in_ch)
+        reconstruction_mode = getattr(config, 'reconstruction_mode', 'residual')
+        self.reconstruction_mode = str(reconstruction_mode).strip().lower()
+        self.trcm_zero_motion_flow = bool(getattr(config, 'trcm_zero_motion_flow', False))
+        self.trc_head = TRCMResidualHead(
+            2 * n_nei, bias=config.bias, aux_in_ch=aux_in_ch,
+            reconstruction_mode=self.reconstruction_mode)
 
         self._res_baseline = None
         self._trc_delta = None
+        self._trc_direct = None
         self._trc_candidate = None
+        self._last_effective_fx = None
         self._res_hook = self.res_conv2.register_forward_hook(self._on_res)
 
         self._fx_hook_trc = self.f_conv3.register_forward_hook(
@@ -258,13 +299,32 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
             ks,
             sampling_mode=getattr(config, 'trcm_sampling_mode', 'dense'),
             explicit_differences=getattr(config, 'trcm_explicit_differences', True),
+            reconstruction_mode=self.reconstruction_mode,
         )
         self.fdf = self.fdf_trc
-        if self.candidate_reliability in (
-                'predicted_soft', 'aux_q', 'aux_v', 'f_decoupled') and (
-                T != 5 or ks != 3 or self.fdf.sampling_mode != 'dense'
-                or not self.fdf.explicit_differences or self.bwarp.scale != 1):
-            raise ValueError('Reliability modes require the full dense TRCM')
+        rel_mode = self.candidate_reliability
+        sampling = self.fdf.sampling_mode
+        explicit = self.fdf.explicit_differences
+        if rel_mode in ('predicted_soft', 'aux_v', 'f_decoupled'):
+            if not (T == 5 and ks == 3 and sampling == 'dense' and explicit
+                    and self.bwarp.scale == 1 and self.reconstruction_mode == 'residual'
+                    and not self.trcm_zero_motion_flow):
+                raise ValueError('Reliability modes require the original dense TRCM')
+        elif rel_mode == 'aux_q':
+            if not (T == 5 and ks == 3 and self.bwarp.scale == 1
+                    and sampling in ('dense', 'point_sampling')
+                    and self.trc_head.aux_proj is not None
+                    and self.trc_head.aux_proj.bias is None
+                    and self.trc_head.net[0].bias is not None):
+                raise ValueError('AUX-Q requires the 36-channel bias-free aux_proj and valid TRCM')
+            active = [sampling != 'dense', not explicit, self.trcm_zero_motion_flow,
+                      self.reconstruction_mode == 'direct']
+            if sum(bool(x) for x in active) > 1:
+                raise ValueError('Matched control arms must activate exactly one mechanism flag')
+        else:
+            if (sampling != 'dense' or not explicit or self.trcm_zero_motion_flow
+                    or self.reconstruction_mode != 'residual'):
+                raise ValueError('Mechanism flags require candidate_reliability=aux_q')
         self.trcm_enabled = True
         self.mgtrc = True
 
@@ -288,6 +348,33 @@ class TRCMRestorationNet(BRNet_SemanticStage2_Spatial_MGDFv2):
     def trcm_candidate(self):
 
         return self._trc_candidate
+
+    @property
+    def trcm_direct(self):
+
+        return self._trc_direct
+
+    @property
+    def effective_fx(self):
+
+        return self._last_effective_fx
+
+    def _prepare_fx(self, fx):
+        """Opt-in Zero-Flow Sampling: share one zero-flow tensor everywhere.
+
+        The returned tensor is consumed by ImageBWarp, TRCM geometry validity,
+        TRCM photometric scaling, and candidate_reliability.weights (probability
+        warp).  Only final sampling flow channels 0:2 are zeroed; channels 2:5
+        and all network features remain intact.
+        """
+        if not self.trcm_zero_motion_flow:
+            self._last_effective_fx = fx
+            return fx
+        fxz = torch.cat([torch.zeros_like(fx[:, :2]), fx[:, 2:]], dim=1)
+        self._last_effective_fx = fxz
+        self.fdf_v2.set_fx(fxz)
+        self.fdf_trc.set_fx(fxz)
+        return fxz
 
     def _on_res(self, mod, inp, out):
         self._res_baseline = out
