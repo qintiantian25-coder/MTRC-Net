@@ -12,9 +12,41 @@
 
 ## Updates
 
+- **December 28, 2026:** Unified repository state for the **Final Block AUX-Q E10 mixed-precision release** (locked checkpoint SHA256 `10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a`, config SHA256 `562b0600b3c1fac65f3432fed5a208064baa88bfc353bd5cf2dfcfc5d79de579`, locked inference policy `C1_FP16_TRUNK`). All final validation/Test/complexity scripts, the final report copy and the exact inference config snapshot are included in this repository; see [Final Block AUX-Q E10 Mixed-Precision Release](#final-block-aux-q-e10-mixed-precision-release-december-28-2026). Legacy EXP-06C / v1.0.0 tables remain below for provenance only.
 - **December 17, 2026:** Updated the standalone MTRC-Net implementation with portable training, inference, evaluation, and data generation pipelines. Selective mixed-precision inference is now enabled by default for practical infrared image restoration, while the original FP32 mode remains the default for formal evaluation.
 - **November 4, 2026:** The General and Block-v1 datasets and four pretrained model checkpoints are now publicly available through [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 - **November 2026:** Initial MTRC-Net source code and experimental documentation released.
+
+## Final Block AUX-Q E10 Mixed-Precision Release (December 28, 2026)
+
+This repository tree is the unified, latest reproducible version for the final Block-v1 AUX-Q E10 result (all final work is contained in the same commit on `main` and `paper-finalization-20261226`).
+
+- **Locked model:** Block AUX-Q E10 checkpoint SHA256 `10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a` (9,958,678 params / 3,546,187 trainable; head 35,905; aux_proj 10,368; weights/buffers FP32). External sealed path: `/root/Qtt/MTRC-IPT-Results/exp16_aux/20261224T161242Z-0027e64/runs/exp16_aux_q/model_stage2/model_best_blockv1_trc.pt`.
+- **Inference config:** SHA256 `562b0600b3c1fac65f3432fed5a208064baa88bfc353bd5cf2dfcfc5d79de579` (exact snapshot: `configs/final_block_aux_q_inference.cfg`).
+- **Locked mixed-precision policy:** `C1_FP16_TRUNK` — FP16 autocast only on the pre-registered IMAN/MGDF trunk scope; all protected FP32 paths (center Spatial Res, IBPD head, `f_conv2/f_conv3`, photometric exp/nonlinear ops, outer image/probability warps, D/V/Q construction, `trc_head`/`aux_proj`, binary masks/fusion) remain FP32; weights stay FP32 in storage. No new precision combination was added after validation.
+- **316-center validation:** `C1_FP16_TRUNK` passed all pre-registered gates (Full pooled PSNR 33.034434 vs original FP32 33.034635 dB, drop 0.000201 dB ≤0.01; worst single-frame drop 0.025784 dB ≤0.05; SSIM drop 1.53e-6; Y_Res bitwise equal; B_pred/M_b changed pixels 0; `max|ΔY_final|=0.147940` disclosed warning >0.10 per plan). FP32-FAST proved bitwise equivalent on all 316 centers (mismatch=0). C2_BF16_TRUNK and C3_BF16_TRUNK_NBRFEAT failed the worst-single-frame gate (0.129730 / 0.130221 dB > 0.05) and were rejected without relaxing any tolerance.
+- **Q30 461-center formal Test (single locked-policy run):** Full pooled PSNR 33.200185 dB vs sealed FP32 reference 33.199657 dB (+0.000529 dB); all 8 pooled regions within gates; worst single-frame drop 0.031357 dB ≤0.05; SSIM drop 5.90e-8; Y_Res bitwise equal to archived spatial_res (461/461); B_pred/M_b changed pixels 0/0; max `|ΔY_final|=0.074810`; mean synchronized E2E 2309.03 ms/frame; peak allocated 11639.5 MiB.
+- **Unified complexity (30 fixed Q30 windows, batch 1, 512×640, warmup 10, repeat 3, synchronized E2E incl. H2D/clamp+uint8/sync):** BasicVSR++ Exp14 233.323 ms / 3871.4 MiB; Original FP32 3572.746 ms / 19786.8 MiB; FP32-FAST (exact dead-branch elimination) 3059.052 ms / 19855.7 MiB; locked C1 2318.501 ms / 11626.1 MiB — **1.541× faster and 41.24% lower peak allocated memory vs Original FP32** (FP32-FAST gives 1.168× from dead-branch elimination; C1 adds 1.319× from mixed precision on the same active path). Supported conv/bmm FLOPs: Original 32076.73 G → FP32-FAST/C1 26827.72 G (C1 changes precision, not MAC count).
+- **Cumulative GPU time for the authorized round (including host-BSOD crash/resume accounting):** 2.058 h conservative < 3.0 h hard cap.
+- **Sealed results root:** `/root/Qtt/MTRC-IPT-Results/mixed_precision_aux_q/20261227T094116Z/`
+  - Final report: `MIXED_PRECISION_AUX_Q_FINAL_REPORT.md` (SHA256 `a7469dad80dbc797142ec4b4bd0a4a686997f7505ff7992231ac05e156808e40`; repository copy `docs/MIXED_PRECISION_AUX_Q_FINAL_REPORT.md`)
+  - Policy lock: `POLICY_LOCK.json`; final seal: `FINAL_SEAL.json`; full manifest: `SHA256SUMS.txt` (987 entries)
+  - Original `PAPER_RESULTS_V02` remains untouched (manifest SHA256 `2bcdd6dde96c3bdbc46e3957a3ccdbee1c30a6ad1ef962226f80d04aef3e5fd2`); independent updated complexity export: `/root/Qtt/MTRC-IPT-Results/PAPER_RESULTS_V02_MIXED_PRECISION_UPDATE`.
+- **Reproducible scripts in this repository:**
+  - `auxq_mixed_precision/`: `core.py` (final AUX-Q model loading/identity and `original_fp32` / `FP32_FAST` / C1/C2/C3 policies), `audit_cpu.py` (source dead-branch audit), `smoke.py` (fixed 2-center deterministic smoke), `validate.py` (original 316-center validation), `validate_resume.py` (crash-resume completion after Windows host BSOD; seam check frame 244 max diff 0, frames 245–315 resumed, preserved partial site under `crash_incident/`).
+  - `auxq_mp_eval/`: `test_eval.py` (single locked Q30 Test against sealed FP32 reference), `complexity_benchmark.py` (unified post-lock complexity), `fix_basic_flops.py` (BasicVSR++ FLOPs diagnostic supplement), `verify_integrity.py` (pre/post-crash identity/environment/316-center coverage), `export_complexity_update.py` (independent complexity export), `make_report.py` (report/manifest/seal generation).
+  - Example commands (see sealed result root `scripts/` copies and `MIXED_PRECISION_AUX_Q_FINAL_REPORT.md` §8 for full protocol details):
+    ```bash
+    export PYTHONPATH=$PWD MKL_THREADING_LAYER=GNU
+    PY=/root/Qtt/MTRC-IPT-Experiments/.venv-ipt/bin/python
+    $PY auxq_mixed_precision/audit_cpu.py
+    $PY auxq_mixed_precision/smoke.py
+    $PY auxq_mixed_precision/validate.py --out <new_output_dir> --gpu 0
+    $PY -m auxq_mp_eval.test_eval --root <locked_result_root> --gpu 0
+    $PY -m auxq_mp_eval.complexity_benchmark --root <locked_result_root> --gpu 0
+    ```
+    `test_eval.py`/`complexity_benchmark.py` verify `POLICY_LOCK.json` implementation hashes and refuse to overwrite existing outputs.
+- **Note on legacy sections below:** The J-STARS v1.0.0 checkpoints (`stage3_model.pt`, old EXP-06C `fast_mixed` C3 ~32.84 dB) and historical Detailed Results tables are retained for provenance only; they are superseded by the Final Block AUX-Q E10 result above. The updated paper complexity export is `PAPER_RESULTS_V02_MIXED_PRECISION_UPDATE` (original `PAPER_RESULTS_V02` is not overwritten).
 
 ## Overview
 
@@ -34,16 +66,16 @@ The framework contains four components:
 The final restoration is obtained by applying the predicted residual only under the compensation mask. The model uses the center frame and its four neighboring frames.
 
 
-### Highlights
+### Highlights (Final Block AUX-Q E10 / PAPER_RESULTS_V02)
 
 | Evaluation setting | Reported result |
 |:---|---:|
-| General dataset — full-image PSNR | **42.806 dB** |
-| General dataset — blind-pixel PSNR | **29.217 dB** |
-| Q30 — full-image PSNR | **32.840 dB** |
-| Q30 — gain over Spatial Res | **+3.460 dB** |
+| General dataset — full-image PSNR (General AUX-Q) | **42.919 dB** (Spatial Res 42.919509 dB, diff −0.000268 dB) |
+| General dataset — blind-pixel PSNR | **29.362 dB** |
+| Q30 — full-image PSNR (final Block AUX-Q E10, sealed FP32) | **33.200 dB** (33.199657 dB; locked C1 mixed 33.200185 dB) |
+| Q30 — gain over Spatial Res (final PAPER_RESULTS_V02 baseline 26.009 dB) | **+7.191 dB** |
 
-Selected quantitative comparisons, ablation results, IBPD detection metrics, and real infrared no-reference results are provided in [Detailed Results](#detailed-results).
+Legacy v1.0.0 / EXP-06C manuscript tables in [Detailed Results](#detailed-results) below are retained for provenance only (old Q30 32.840 dB). Authoritative final tables are in `/root/Qtt/MTRC-IPT-Results/PAPER_RESULTS_V02/` and the final mixed-precision report copy in `docs/MIXED_PRECISION_AUX_Q_FINAL_REPORT.md`.
 
 ### Large Contiguous Blind-Pixel Restoration (Q30)
 <p align="center">
@@ -205,6 +237,8 @@ by `add_new_dataset.py`). Generated data are written under the selected
 
 ## Model Checkpoints
 
+> **Final Block AUX-Q E10 note:** the authoritative final checkpoint is SHA256 `10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a` (external sealed path documented in [Final Block AUX-Q E10 Mixed-Precision Release](#final-block-aux-q-e10-mixed-precision-release-december-28-2026)). The v1.0.0 release checkpoints below correspond to the historical EXP-06C/J-STARS release and are retained for provenance.
+
 Four pretrained model checkpoints are available in [GitHub Release v1.0.0](https://github.com/qintiantian25-coder/MTRC-Net/releases/tag/v1.0.0).
 
 | Checkpoint | Description | Download |
@@ -329,7 +363,9 @@ argument (default `original_fp32`). `fast_fp32` is the B1 fast path and
 `fast_mixed` is the verified selective-FP16 C3 path, both implemented in
 `inference/mtrc_inference.py`.
 
-### Inference Efficiency
+### Inference Efficiency (Legacy EXP-06C J-STARS release)
+
+> The table and numbers in this subsection are historical EXP-06C release values (`fast_mixed` C3, Q30 32.840 dB). The final Block AUX-Q E10 mixed-precision release uses locked `C1_FP16_TRUNK` (Q30 33.200185 dB; 2318.5 ms vs Original FP32 3572.7 ms; 11626 MiB peak allocated) as documented in [Final Block AUX-Q E10 Mixed-Precision Release](#final-block-aux-q-e10-mixed-precision-release-december-28-2026).
 
 The three inference modes trade implementation cost against numerical fidelity:
 
@@ -381,6 +417,8 @@ python main.py --test --config_path ./stage3.cfg
 ```
 
 ## Detailed Results
+
+> **Historical v1.0.0 / EXP-06C manuscript tables.** The tables in this section are preserved for provenance and are not the final Block AUX-Q E10 results. Authoritative final tables (General, Block four-severity, Q30 regions/fusion/ablations, IBPD, complexity) are exported in `/root/Qtt/MTRC-IPT-Results/PAPER_RESULTS_V02/` and summarized in `docs/MIXED_PRECISION_AUX_Q_FINAL_REPORT.md`.
 
 ### General blind-pixel dataset
 

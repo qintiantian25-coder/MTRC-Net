@@ -141,7 +141,7 @@ def measure_basic(rows, device, warmup, measure, repeat):
     ref_dir = PF / "external_eval/basicvsrpp_block/Q30/float"
     return dict(model=model, cfg=None, make=make, forward_core=forward_core, e2e=e2e,
                 reference=lambda name: ref_dir / (name + ".npy"),
-                ident_fn=lambda m: {"state_sha256": sha256(hashes[0])},
+                ident_fn=lambda m: {"state_sha256": hashes[0]},
                 params=params, config=paths[0], weights=paths[0],
                 sha=hashes[0], mode="block_v1_finetune_basicvsrpp",
                 workspace=str(EE_WORKSPACE)), None
@@ -263,32 +263,25 @@ def run_method(name, rows, device, warmup, measure, repeat, out):
     return result
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--gpu", type=int, default=0)
-    ap.add_argument("--warmup", type=int, default=10)
-    ap.add_argument("--measure", type=int, default=30)
-    ap.add_argument("--repeat", type=int, default=3)
-    args = ap.parse_args(argv)
-    device = torch.device(f"cuda:{args.gpu}")
-    torch.cuda.set_device(device)
-    out = PF / "complexity"
-    out.mkdir(parents=True, exist_ok=True)
-    require(sha256(Q30_MANIFEST) == af.Q30_MANIFEST_SHA, "Q30 manifest changed")
-    all_rows = list(csv.DictReader(Q30_MANIFEST.open(encoding="utf-8")))
-    selected = [r for _, r in select_windows(all_rows, per_seq=5)][: args.measure]
-    require(len(selected) == args.measure, "Insufficient windows")
+def params_total(params):
+    if isinstance(params, dict):
+        if "total" in params:
+            return int(params["total"])
+        return int(sum(params.values()))
+    return int(params)
+
+
+def aggregate_existing(out, args):
     results = {}
     for name in ("exp14_basicvsrpp_block", "exp16_aux_q"):
-        results[name] = run_method(name, selected, device, args.warmup, args.measure, args.repeat, out)
-    # comparison table
-    a = results["exp14_basicvsrpp_block"]
-    b = results["exp16_aux_q"]
+        path = out / f"{name}.json"
+        require(path.is_file(), f"Missing completed measurement {path}")
+        results[name] = json.loads(path.read_text())
     rows = []
     for name, d in results.items():
         rows.append(dict(
             method=name,
-            total_params=d["params"]["total"] if isinstance(d["params"], dict) and "total" in d["params"] else sum(d["params"].values()),
+            total_params=params_total(d["params"]),
             flops_supported_G=d["flops"].get("total_G"),
             e2e_mean_ms=d["timing_ms"]["mean_ms"],
             e2e_median_ms=d["timing_ms"]["median_ms"],
@@ -312,8 +305,36 @@ def main(argv=None):
         basicvsrpp_ops=results["exp14_basicvsrpp_block"]["flops"].get("supported_op_keys"),
         auxq_ops=results["exp16_aux_q"]["flops"].get("supported_op_keys"),
         caveat="FlopCounterMode counts conv/bmm only; check op keys for uncovered ops (deform conv, grid_sample, SPyNet custom ops).",
+        reused_completed_measurement=True,
+        measurement_sources={k: dict(path=str(out / f"{k}.json"), sha256=sha256(out / f"{k}.json")) for k in results},
     ))
     print("COMPLEXITY_PAIR_OK", flush=True)
+    return results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--warmup", type=int, default=10)
+    ap.add_argument("--measure", type=int, default=30)
+    ap.add_argument("--repeat", type=int, default=3)
+    ap.add_argument("--reuse-existing", action="store_true")
+    args = ap.parse_args(argv)
+    device = torch.device(f"cuda:{args.gpu}")
+    torch.cuda.set_device(device)
+    out = PF / "complexity"
+    out.mkdir(parents=True, exist_ok=True)
+    require(sha256(Q30_MANIFEST) == af.Q30_MANIFEST_SHA, "Q30 manifest changed")
+    all_rows = list(csv.DictReader(Q30_MANIFEST.open(encoding="utf-8")))
+    selected = [r for _, r in select_windows(all_rows, per_seq=5)][: args.measure]
+    require(len(selected) == args.measure, "Insufficient windows")
+    if args.reuse_existing:
+        aggregate_existing(out, args)
+        return
+    results = {}
+    for name in ("exp14_basicvsrpp_block", "exp16_aux_q"):
+        results[name] = run_method(name, selected, device, args.warmup, args.measure, args.repeat, out)
+    aggregate_existing(out, args)
 
 
 if __name__ == "__main__":
