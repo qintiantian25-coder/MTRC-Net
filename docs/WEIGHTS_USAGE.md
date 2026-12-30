@@ -35,4 +35,4 @@ The checkpoint contains `model_D_state_dict` and `model_R_state_dict` (plus opti
 
 ## Licensing note
 
-The public release license for model weights requires explicit confirmation by the authors; see `LICENSE_AND_PROVENANCE.md`.
+The released Block-v1 AUX-Q E10 model weights are licensed under the MIT License (`Copyright (c) 2026 Tiantian Qin`); see `WEIGHTS_LICENSE.md`. The upstream FMA-Net MIT license and copyright notice are retained unchanged in `LICENSE`; see `LICENSE_AND_PROVENANCE.md`. Datasets are not included in this release.

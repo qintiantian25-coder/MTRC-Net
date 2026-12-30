@@ -22,4 +22,4 @@
 ## Compatibility / scope
 - The separate **General AUX-Q E18** checkpoint (SHA256 `a8bd882e789584de467fb7faef529cc03633fd3dc2fc1d061bf993bddaebdc03`) is not included and must not be substituted for Block-v1 AUX-Q E10.
 - Weights and datasets are not included in the source package; see `docs/WEIGHTS_USAGE.md` and `docs/DATASET_USAGE.md`.
-- FMA-Net upstream MIT notice is retained unchanged in `LICENSE`; new code copyright subject, weight release license and dataset license require explicit author confirmation (`LICENSE_AND_PROVENANCE.md`).
+- The FMA-Net upstream MIT notice is retained unchanged in `LICENSE` (`Copyright (c) 2024 KAIST-VICLab`). MTRC-Net-specific code additions and the final Block-v1 AUX-Q E10 model weights are licensed under the MIT License (`Copyright (c) 2026 Tiantian Qin`; see `LICENSE` and `WEIGHTS_LICENSE.md`). Datasets are not included in this release.
