@@ -28,3 +28,4 @@ runs/
 *.rar
 *.png
 *.svg
+!assets/*.png

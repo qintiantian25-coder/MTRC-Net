@@ -33,6 +33,6 @@
 ## Attribution
 
 Actual manuscript authors/citation (see README):
-Tiantian Qin, Zifei Yu, Haixin Jiang, Dandan Li, and Peng Rao.
+Tiantian Qin, Zifei Yu, Haixin Jiang, Dandan Li, Xin Chen, and Peng Rao.
 
 Unnecessary personal contact details, author-side filesystem paths and internal logs are omitted from this public release. Actual authors remain credited in the README/citation; upstream copyright and license notices are retained. This file is a provenance record, not legal advice.

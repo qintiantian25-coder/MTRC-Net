@@ -1,7 +1,7 @@
 {
   "release_name": "MTRC-Net AUX-Q v2.0.0",
   "version": "2.0.0",
-  "generated_utc": "2026-12-30T06:02:25Z",
+  "generated_utc": "2026-12-30T11:52:53Z",
   "repository": "https://github.com/qintiantian25-coder/MTRC-Net",
   "status": "v2.0.0 public source and release metadata finalized; final model weights and checksum asset are distributed via GitHub Release v2.0.0",
   "locked_checkpoint_sha256": "10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a",
@@ -22,13 +22,14 @@
   "weights_license_file": "WEIGHTS_LICENSE.md",
   "weights_license_sha256": "8ec394ea6f431d6b1bfbab2387ec1abf9cc8fae972d712588d77cb80c912962e",
   "license_status": "MTRC-Net-specific code additions and the final Block-v1 AUX-Q E10 model weights are released under the MIT License (Copyright (c) 2026 Tiantian Qin); the FMA-Net upstream MIT notice (Copyright (c) 2024 KAIST-VICLab) is retained unchanged. Datasets are not included in this release and remain outside its license scope.",
-  "file_count": 46,
-  "sha256sums_entries": 44,
-  "sha256sums_sha256": "790183935d285afacc456aaf849bd3ff34fd90dfe36e5170bfde3d88f8446abe",
+  "file_count": 49,
+  "sha256sums_entries": 47,
+  "sha256sums_sha256": "3704119b93919edd65e1d3d983dfaaaf12a71b0b7d514b97534e1e6d9c7f9582",
   "notes": [
     "Final Block-v1 AUX-Q E10 model weights, network computation and C1_FP16_TRUNK policy are unchanged from the accepted sealed evaluation.",
     "Author-side absolute paths, internal reports, debug/audit logs and external comparison-model adapters were removed from the public tree; removed files are preserved in the private archive.",
     "The final checkpoint is distributed as a GitHub Release asset and is not stored in Git; datasets are not included in this release; see docs/WEIGHTS_USAGE.md and docs/DATASET_USAGE.md.",
-    "SHA256SUMS.txt covers all package files except RELEASE_MANIFEST.json and SHA256SUMS.txt itself."
+    "SHA256SUMS.txt covers all package files except RELEASE_MANIFEST.json and SHA256SUMS.txt itself.",
+    "Main-branch documentation update: README.md, README figures in assets/, the .gitignore figure exception, and the author attribution in LICENSE_AND_PROVENANCE.md were updated; model code, configuration, weights, and the v2.0.0 Tag/Release assets are unchanged."
   ]
 }
