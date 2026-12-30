@@ -152,8 +152,7 @@ class Config:
             "training", "resume_iman_lr_match_r", fallback=False)
         self.ipt_experiment_id = parser.get("training", "ipt_experiment_id", fallback="")
         self.candidate_reliability = parser.get(
-            "exp16", "candidate_reliability",
-            fallback=parser.get("exp15", "candidate_reliability", fallback="geometry_only"),
+            "auxq", "candidate_reliability", fallback="geometry_only"
         )
         if self.candidate_reliability not in (
             "geometry_only", "predicted_soft", "aux_q", "aux_v", "f_decoupled"
@@ -177,8 +176,7 @@ class Config:
             "training", "trcm_zero_motion_flow", fallback=False
         )
         self.matched_control = parser.get(
-            "exp16", "matched_control",
-            fallback=parser.get("training", "matched_control", fallback=""),
+            "auxq", "matched_control", fallback=""
         ).strip()
         self.checkpoint_psnr_tolerance = float(parser.get("training", "checkpoint_psnr_tolerance", fallback="1e-4"))
         self.checkpoint_blind_l1_tolerance = float(parser.get("training", "checkpoint_blind_l1_tolerance", fallback="1e-6"))

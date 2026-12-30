@@ -1,0 +1,27 @@
+{
+  "release_name": "MTRC-Net AUX-Q v2.0.0",
+  "version": "2.0.0",
+  "generated_utc": "2026-12-29T16:10:54Z",
+  "repository": "https://github.com/qintiantian25-coder/MTRC-Net",
+  "status": "v2.0.0 public release candidate prepared and independently accepted locally; no remote operations performed",
+  "locked_checkpoint_sha256": "10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a",
+  "general_aux_q_checkpoint_sha256": "a8bd882e789584de467fb7faef529cc03633fd3dc2fc1d061bf993bddaebdc03",
+  "general_aux_q_included": false,
+  "checkpoint_release_asset": "mtrc_net_aux_q_e10_v2.0.0.pt",
+  "checkpoint_download_url": "https://github.com/qintiantian25-coder/MTRC-Net/releases/download/v2.0.0/mtrc_net_aux_q_e10_v2.0.0.pt",
+  "inference_config_sha256": "ea5e2360e578b988874b528e6b8f785ca212f8af49352596f533e7872da7ec9d",
+  "locked_policy": "C1_FP16_TRUNK",
+  "default_entry": "infer_auxq.py",
+  "default_entry_sha256": "4dcdfbcef0ae7744299ed8ac9f64d0a31d9a3ea84fe6fe66ab10f02bdbb3fcbc",
+  "license_sha256": "8bc1a9af17ec991911435d4224fb111d93872d19c757bd44f9f271da60eb2afe",
+  "license_status": "LICENSE retained unchanged (MIT, Copyright (c) 2024 KAIST-VICLab; FMA-Net upstream notice). New MTRC-Net code copyright subject, model-weight license and dataset license require explicit author confirmation.",
+  "file_count": 45,
+  "sha256sums_entries": 43,
+  "sha256sums_sha256": "b8dc2e38c23756da093883cc1354897e681abd6e1b993e39deca077af32ab69f",
+  "notes": [
+    "Final Block-v1 AUX-Q E10 model weights, network computation and C1_FP16_TRUNK policy are unchanged from the accepted sealed evaluation.",
+    "Author-side absolute paths, internal reports, debug/audit logs and external comparison-model adapters were removed from the public tree; removed files are preserved in the private archive.",
+    "Weights and datasets are not included in the source package; see docs/WEIGHTS_USAGE.md and docs/DATASET_USAGE.md.",
+    "SHA256SUMS.txt covers all package files except RELEASE_MANIFEST.json and SHA256SUMS.txt itself."
+  ]
+}

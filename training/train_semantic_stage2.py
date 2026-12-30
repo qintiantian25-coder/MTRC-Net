@@ -14,7 +14,13 @@ from models.model import load_state_compat
 from training.train import Trainer
 
 
-from diagnostics.probe_semantic_stage2_candidates import _psnr as _cand_psnr   # noqa: E402
+def _cand_psnr(a, b, m=None):
+    d = (a - b) ** 2
+    if m is None:
+        mse = float(d.mean())
+    else:
+        mse = float((d * m).sum() / m.sum().clamp_min(1.0))
+    return float('inf') if mse <= 0 else float(10.0 * np.log10(1.0 / mse))
 
 
 class Trainer_SemanticStage2(Trainer):

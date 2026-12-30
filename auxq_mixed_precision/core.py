@@ -15,31 +15,24 @@ import numpy as np
 import torch
 from einops import rearrange
 
+import os
 from common.determinism import set_global_determinism
-from ipt_experiments import exp16_aux as e16
-from ipt_experiments import exp16_matched as exm
-from ipt_experiments.training import sha256
+from . import final_model as fm
+from .final_model import sha256
 sha256_file = sha256
 from inference.mtrc_inference import infer_window
 from models.stage3_trcm import CH_DELTA
 
-WS = Path("/root/Qtt/MTRC-IPT-PaperFinalization-20261226")
-FINAL_RUN = Path("/root/Qtt/MTRC-IPT-Results/exp16_aux/20261224T161242Z-0027e64/runs/exp16_aux_q")
-FINAL_CFG = FINAL_RUN / "inference.cfg"
-FINAL_CKPT = FINAL_RUN / "model_stage2/model_best_blockv1_trc.pt"
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+FINAL_CFG = Path(os.environ.get(
+    "MTRC_AUXQ_CONFIG",
+    str(PACKAGE_ROOT / "configs" / "final_block_aux_q_inference.cfg"),
+))
+FINAL_CKPT = Path(os.environ.get(
+    "MTRC_AUXQ_CHECKPOINT",
+    str(PACKAGE_ROOT / "checkpoints" / "mtrc_net_aux_q_e10_v2.0.0.pt"),
+))
 FINAL_SHA = "10559b2c91bcad31e8824b9e31981c67302e5ddcb9a1e818398a8505bf5d778a"
-VAL_MANIFEST = Path("/root/Qtt/MTRC-IPT-Results/exp15/runs/20261224T041224Z-0027e64/evaluation/val/manifest.csv")
-VAL_MANIFEST_SHA = "2e453532ada35d1c434a9ea943094dcbd553a264f4e4026d8b384da3c4ca7612"
-Q30_MANIFEST = Path(
-    "/root/Qtt/MTRC-IPT-Results/manifests/Q30/40a0e60d6c7505745e838a1f608c46adf63abe170f0c1e9ecf2698a0bbcaf14c.csv")
-Q30_MANIFEST_SHA = "5efef08dff4de7e5dd46bef937634602da0b6badeee0f7089d36cb13c7c93e72"
-Q30_MANIFEST_DIGEST = "40a0e60d6c7505745e838a1f608c46adf63abe170f0c1e9ecf2698a0bbcaf14c"
-SEALED_Q30_FLOAT = Path(
-    "/root/Qtt/MTRC-IPT-Results/final_test/20261225T103327Z-0027e64/"
-    "evaluation/predictions/exp16_aux_q/Q30/float")
-BASICVSRPP_REF_RUN = Path(
-    "/root/Qtt/MTRC-IPT-Results/runs/exp14_basicvsrpp_block/basicvsrpp/block_v1/standard/"
-    "ipt-phase3-20261223T043959Z-12a4f64")
 
 ORIGINAL = "original_fp32"
 FP32_FAST = "FP32_FAST"
@@ -76,7 +69,7 @@ def load_final_model(device="cuda:0"):
             and torch.get_float32_matmul_precision() == "highest", "TF32 must be off")
     require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "CUDA/BF16 required")
     require(sha256(FINAL_CKPT) == FINAL_SHA, "Final AUX-Q checkpoint changed")
-    cfg, model = e16.load(str(FINAL_CFG), str(FINAL_CKPT), FINAL_SHA, "aux_q")
+    cfg, model = fm.load_final_checkpoint(str(FINAL_CFG), str(FINAL_CKPT), FINAL_SHA, "aux_q")
     require(cfg.detect_mode == "detect", "Unexpected detect_mode")
     require(model.mtrc_fusion_mode == "paper_fill" and model.mtrc_detect_threshold == 0.5,
             "Unexpected fusion/threshold")
@@ -85,15 +78,15 @@ def load_final_model(device="cuda:0"):
     require(rn.candidate_reliability == "aux_q" and trcm.sampling_mode == "dense"
             and trcm.explicit_differences and trcm.reconstruction_mode == "residual"
             and not rn.trcm_zero_motion_flow, "Wrong final AUX-Q mechanism flags")
-    ident = exm.identity(model)
-    require(ident["frozen_sha256"] == exm.BLOCK_FROZEN_SHA256, "Frozen identity mismatch")
-    require(ident["res_sha256"] == exm.BLOCK_RES_SHA256, "Res identity mismatch")
-    require(ident["buffers_sha256"] == exm.BLOCK_BUFFERS_SHA256, "Buffers identity mismatch")
+    ident = fm.identity(model)
+    require(ident["frozen_sha256"] == fm.BLOCK_FROZEN_SHA256, "Frozen identity mismatch")
+    require(ident["res_sha256"] == fm.BLOCK_RES_SHA256, "Res identity mismatch")
+    require(ident["buffers_sha256"] == fm.BLOCK_BUFFERS_SHA256, "Buffers identity mismatch")
     ndt = sum(p.numel() for p in model.parameters())
     ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    require((ndt, ntr) == (exm.TOTAL_PARAMS, exm.TRAINABLE_PARAMS), "Parameter count mismatch")
-    require(sum(p.numel() for p in rn.trc_head.parameters()) == exm.HEAD_PARAMS, "Head count mismatch")
-    require(sum(p.numel() for p in rn.trc_head.aux_proj.parameters()) == exm.AUX_PROJ_PARAMS, "Aux count mismatch")
+    require((ndt, ntr) == (fm.TOTAL_PARAMS, fm.TRAINABLE_PARAMS), "Parameter count mismatch")
+    require(sum(p.numel() for p in rn.trc_head.parameters()) == fm.HEAD_PARAMS, "Head count mismatch")
+    require(sum(p.numel() for p in rn.trc_head.aux_proj.parameters()) == fm.AUX_PROJ_PARAMS, "Aux count mismatch")
     require(all(p.dtype == torch.float32 for p in model.parameters()), "Non-FP32 model weights")
     require(all(p.dtype == torch.float32 for p in model.buffers()), "Non-FP32 model buffers")
     model = model.to(device).eval()
